@@ -30,6 +30,17 @@ jobs:
       - name: Test (Windows MSVC)
         run: cargo test --workspace *>&1 | Tee-Object -FilePath test.log; exit $LASTEXITCODE
 
+      - name: 失败时把编译错误行暴露为匿名可见的注解
+        if: failure()
+        shell: pwsh
+        run: |
+          $f = if (Test-Path check.log) { 'check.log' } elseif (Test-Path build.log) { 'build.log' } else { 'test.log' }
+          $errs = Select-String -Path $f -Pattern '^(error|warning)' | Select-Object -First 15
+          foreach ($e in $errs) { Write-Output ("::error::{0}" -f $e.Line) }
+          if (-not $errs) {
+            Get-Content $f -Tail 40 | ForEach-Object { Write-Output ("::error::{0}" -f $_) }
+          }
+
       - name: Push logs to ci-logs branch (失败时匿名可查)
         if: failure()
         shell: pwsh
@@ -39,4 +50,4 @@ jobs:
           foreach ($f in 'check.log','build.log','test.log') { if (Test-Path $f) { git add $f } }
           if (-not (git status --porcelain)) { Write-Host 'no logs to commit'; exit 0 }
           git commit -m "ci-logs: $env:GITHUB_SHA"
-          git push -f origin ci-logs
+          git push -f origin HEAD:refs/heads/ci-logs
