@@ -54,12 +54,12 @@ libc = "0.2"
 http-body-util = "0.1"
 
 
-vm-memory = { version = "0.16", features = ["backend-mmap"] }
-linux-loader = { version = "0.13", features = ["bzimage"] }
-# linux-loader 0.12 需要 vm-memory backend-mmap 特性
+vm-memory = { version = "0.18", features = ["backend-mmap"] }
+linux-loader = { version = "0.14", features = ["bzimage"] }
+
 # thiserror / tokio / axum
 acpi_tables = "0.2"
-virtio-queue = "0.14"
+virtio-queue = "0.18"
 virtio-bindings = "0.2"
 # rutabaga_gfx (git, M9)
 
