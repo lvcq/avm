@@ -30,7 +30,6 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-rust-version = "1.75"
 
 [workspace.dependencies]
 avm-core = { path = "crates/core" }
@@ -38,11 +37,8 @@ avm-hypervisor = { path = "crates/hypervisor" }
 avm-vmm = { path = "crates/vmm" }
 avm-devices = { path = "crates/devices" }
 avm-daemon = { path = "crates/daemon" }
-avm-pool = { path = "crates/pool" }
-avm-assist = { path = "crates/assist" }
 avm-api = { path = "crates/api" }
 avm-client = { path = "crates/client" }
-avm-panel = { path = "panel" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 serde = { version = "1", features = ["derive"] }
