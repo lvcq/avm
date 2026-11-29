@@ -1,4 +1,4 @@
-# avm Windows WHPX 真机验证脚本
+﻿# avm Windows WHPX 真机验证脚本
 # 用法（管理员 PowerShell）：
 #   .\scripts\verify.ps1              # 全部阶段
 #   .\scripts\verify.ps1 -MaxStage 2  # 只跑到指定阶段
