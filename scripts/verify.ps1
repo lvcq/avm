@@ -7,6 +7,9 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+# 修复中文输出乱码：控制台切 UTF-8 代码页
+chcp 65001 > $null
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $expectedToy = "avm toy guest OK"
 
 function Fail($stage, $msg) {
