@@ -192,10 +192,22 @@ pub(crate) mod raw {
                 *mut core::ffi::c_void,
                 FnRunVirtualProcessor,
             >(run_vp),
-            set_virtual_processor_reg: std::mem::transmute::<
-                *mut core::ffi::c_void,
-                FnSetVirtualProcessorReg,
-            >(set_reg),
+            set_virtual_processor_reg: if set_reg.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<
+                    *mut core::ffi::c_void,
+                    FnSetVirtualProcessorReg,
+                >(set_reg))
+            },
+            set_virtual_processor_registers: if set_regs.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<
+                    *mut core::ffi::c_void,
+                    FnSetVirtualProcessorRegisters,
+                >(set_regs))
+            },
         })
     }
 
@@ -208,19 +220,19 @@ pub(crate) mod raw {
         api().is_some()
     }
 
-    pub fn create_partition(handle: *mut WHV_PARTITION_HANDLE) -> HRESULT {
+    pub unsafe fn create_partition(handle: *mut WHV_PARTITION_HANDLE) -> HRESULT {
         match api() {
             Some(a) => unsafe { (a.create_partition)(handle) },
             None => -1,
         }
     }
-    pub fn delete_partition(handle: WHV_PARTITION_HANDLE) -> HRESULT {
+    pub unsafe fn delete_partition(handle: WHV_PARTITION_HANDLE) -> HRESULT {
         match api() {
             Some(a) => unsafe { (a.delete_partition)(handle) },
             None => -1,
         }
     }
-    pub fn set_partition_property(
+    pub unsafe fn set_partition_property(
         handle: WHV_PARTITION_HANDLE,
         code: u32,
         value: WhvPartitionProperty,
@@ -230,7 +242,7 @@ pub(crate) mod raw {
             None => -1,
         }
     }
-    pub fn map_gpa_range(
+    pub unsafe fn map_gpa_range(
         handle: WHV_PARTITION_HANDLE,
         source: *mut u8,
         gpa: u64,
@@ -242,7 +254,7 @@ pub(crate) mod raw {
             None => -1,
         }
     }
-    pub fn create_virtual_processor(
+    pub unsafe fn create_virtual_processor(
         handle: WHV_PARTITION_HANDLE,
         index: u32,
         flags: u32,
@@ -252,7 +264,7 @@ pub(crate) mod raw {
             None => -1,
         }
     }
-    pub fn run_virtual_processor(
+    pub unsafe fn run_virtual_processor(
         handle: WHV_PARTITION_HANDLE,
         index: u32,
         context: *mut WhvRunVpExitContext,
@@ -267,11 +279,30 @@ pub(crate) mod raw {
         handle: WHV_PARTITION_HANDLE,
         index: u32,
         name: u32,
-        value: *const core::ffi::c_void,
-        size: u32,
+        value: u64,
     ) -> HRESULT {
         match api() {
-            Some(a) => unsafe { (a.set_virtual_processor_reg)(handle, index, name, value, size) },
+            Some(a) => {
+                // 单数 API 优先：直接按 8 字节值设置
+                if let Some(f) = a.set_virtual_processor_reg {
+                    return unsafe {
+                        (f)(
+                            handle,
+                            index,
+                            name,
+                            &value as *const u64 as *const core::ffi::c_void,
+                            8,
+                        )
+                    };
+                }
+                // 复数 API 兜底：WHV_REGISTER_VALUE 为 16 字节联合，GPR 取低 8 字节
+                if let Some(f) = a.set_virtual_processor_registers {
+                    let buf = [value, 0u64];
+                    let names = [name];
+                    return unsafe { (f)(handle, index, names.as_ptr(), buf.as_ptr(), 1) };
+                }
+                -1
+            }
             None => -1,
         }
     }
@@ -421,7 +452,7 @@ impl Partition for WhpPartition {
         }
 
         #[cfg(windows)]
-        unsafe {
+        {
             let mut ctx = WhvRunVpExitContext::default();
             hr_ok(
                 "WinHvRunVirtualProcessor",
@@ -460,7 +491,7 @@ impl Partition for WhpPartition {
         }
 
         #[cfg(windows)]
-        unsafe {
+        {
             hr_ok(
                 "WinHvSetVirtualProcessorReg(RIP)",
                 raw::set_virtual_processor_reg(self.handle, vcpu, WHvX64RegisterRip, rip),
