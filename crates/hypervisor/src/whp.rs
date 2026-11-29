@@ -86,68 +86,183 @@ impl Default for WhvRunVpExitContext {
 
 #[cfg(windows)]
 pub(crate) mod raw {
+    //! 运行时动态加载 WinHvPlatform.dll（libkrun 做法）：
+    //! 不依赖 WinHvPlatform.lib 静态导入库（部分 SDK 布局缺失会 LNK1120），
+    //! 且未启用 Hyper-V 的机器能优雅降级而不是链接失败。
+
     use super::*;
-
-    #[link(name = "WinHvPlatform")]
-    extern "system" {
-        pub fn WinHvCreatePartition(handle: *mut WHV_PARTITION_HANDLE) -> HRESULT;
-        pub fn WinHvDeletePartition(handle: WHV_PARTITION_HANDLE) -> HRESULT;
-        pub fn WinHvSetPartitionProperty(
-            handle: WHV_PARTITION_HANDLE,
-            code: u32,
-            value: WhvPartitionProperty,
-        ) -> HRESULT;
-        pub fn WinHvMapGpaRange(
-            handle: WHV_PARTITION_HANDLE,
-            source: *mut u8,
-            gpa: u64,
-            size: u64,
-            flags: u32,
-        ) -> HRESULT;
-        pub fn WinHvCreateVirtualProcessor(
-            handle: WHV_PARTITION_HANDLE,
-            index: u32,
-            flags: u32,
-        ) -> HRESULT;
-        pub fn WinHvRunVirtualProcessor(
-            handle: WHV_PARTITION_HANDLE,
-            index: u32,
-            context: *mut WhvRunVpExitContext,
-            size: u32,
-        ) -> HRESULT;
-        pub fn WinHvSetVirtualProcessorRegisters(
-            handle: WHV_PARTITION_HANDLE,
-            index: u32,
-            names: *const u32,
-            values: *const u64,
-            count: u32,
-        ) -> HRESULT;
-        pub fn WinHvSetVirtualProcessorReg(
-            handle: WHV_PARTITION_HANDLE,
-            index: u32,
-            name: u32,
-            value: *const core::ffi::c_void,
-            size: u32,
-        ) -> HRESULT;
-    }
-
-    /// 是否能加载 WinHvPlatform.dll（doctor / 运行前检测）。
-    pub fn library_available() -> bool {
-        unsafe {
-            let h = LoadLibraryA(b"WinHvPlatform.dll\0".as_ptr());
-            if h.is_null() {
-                false
-            } else {
-                FreeLibrary(h);
-                true
-            }
-        }
-    }
+    use std::sync::OnceLock;
 
     #[link(name = "kernel32")]
     extern "system" {
         fn LoadLibraryA(name: *const u8) -> *mut core::ffi::c_void;
-        fn FreeLibrary(lib: *mut core::ffi::c_void) -> i32;
+        fn GetProcAddress(lib: *mut core::ffi::c_void, name: *const u8) -> *mut core::ffi::c_void;
+    }
+
+    type FnCreatePartition = unsafe extern "system" fn(*mut WHV_PARTITION_HANDLE) -> HRESULT;
+    type FnDeletePartition = unsafe extern "system" fn(WHV_PARTITION_HANDLE) -> HRESULT;
+    type FnSetPartitionProperty =
+        unsafe extern "system" fn(WHV_PARTITION_HANDLE, u32, WhvPartitionProperty) -> HRESULT;
+    type FnMapGpaRange =
+        unsafe extern "system" fn(WHV_PARTITION_HANDLE, *mut u8, u64, u64, u32) -> HRESULT;
+    type FnCreateVirtualProcessor =
+        unsafe extern "system" fn(WHV_PARTITION_HANDLE, u32, u32) -> HRESULT;
+    type FnRunVirtualProcessor = unsafe extern "system" fn(
+        WHV_PARTITION_HANDLE,
+        u32,
+        *mut WhvRunVpExitContext,
+        u32,
+    ) -> HRESULT;
+    type FnSetVirtualProcessorReg = unsafe extern "system" fn(
+        WHV_PARTITION_HANDLE,
+        u32,
+        u32,
+        *const core::ffi::c_void,
+        u32,
+    ) -> HRESULT;
+
+    struct WhpApi {
+        create_partition: FnCreatePartition,
+        delete_partition: FnDeletePartition,
+        set_partition_property: FnSetPartitionProperty,
+        map_gpa_range: FnMapGpaRange,
+        create_virtual_processor: FnCreateVirtualProcessor,
+        run_virtual_processor: FnRunVirtualProcessor,
+        set_virtual_processor_reg: FnSetVirtualProcessorReg,
+    }
+
+    static API: OnceLock<Option<WhpApi>> = OnceLock::new();
+
+    unsafe fn try_load() -> Option<WhpApi> {
+        let lib = LoadLibraryA(b"WinHvPlatform.dll\0".as_ptr());
+        if lib.is_null() {
+            return None;
+        }
+        macro_rules! get {
+            ($name:literal) => {
+                GetProcAddress(lib, concat!($name, "\0").as_ptr())
+            };
+        }
+        // 宏内转闭包以保持类型推断：逐个取符号，任一缺失即整体失败
+        let create = get!("WinHvCreatePartition");
+        let delete = get!("WinHvDeletePartition");
+        let set_prop = get!("WinHvSetPartitionProperty");
+        let map = get!("WinHvMapGpaRange");
+        let create_vp = get!("WinHvCreateVirtualProcessor");
+        let run_vp = get!("WinHvRunVirtualProcessor");
+        let set_reg = get!("WinHvSetVirtualProcessorReg");
+        if create.is_null()
+            || delete.is_null()
+            || set_prop.is_null()
+            || map.is_null()
+            || create_vp.is_null()
+            || run_vp.is_null()
+            || set_reg.is_null()
+        {
+            return None;
+        }
+        Some(WhpApi {
+            create_partition: std::mem::transmute::<*mut core::ffi::c_void, FnCreatePartition>(
+                create,
+            ),
+            delete_partition: std::mem::transmute::<*mut core::ffi::c_void, FnDeletePartition>(
+                delete,
+            ),
+            set_partition_property: std::mem::transmute::<
+                *mut core::ffi::c_void,
+                FnSetPartitionProperty,
+            >(set_prop),
+            map_gpa_range: std::mem::transmute::<*mut core::ffi::c_void, FnMapGpaRange>(map),
+            create_virtual_processor: std::mem::transmute::<
+                *mut core::ffi::c_void,
+                FnCreateVirtualProcessor,
+            >(create_vp),
+            run_virtual_processor: std::mem::transmute::<
+                *mut core::ffi::c_void,
+                FnRunVirtualProcessor,
+            >(run_vp),
+            set_virtual_processor_reg: std::mem::transmute::<
+                *mut core::ffi::c_void,
+                FnSetVirtualProcessorReg,
+            >(set_reg),
+        })
+    }
+
+    fn api() -> Option<&'static WhpApi> {
+        API.get_or_init(|| unsafe { try_load() }).as_ref()
+    }
+
+    /// 是否能加载并解析 WinHvPlatform.dll 全部所需符号（doctor / 运行前检测）。
+    pub fn library_available() -> bool {
+        api().is_some()
+    }
+
+    pub fn create_partition(handle: *mut WHV_PARTITION_HANDLE) -> HRESULT {
+        match api() {
+            Some(a) => unsafe { (a.create_partition)(handle) },
+            None => -1,
+        }
+    }
+    pub fn delete_partition(handle: WHV_PARTITION_HANDLE) -> HRESULT {
+        match api() {
+            Some(a) => unsafe { (a.delete_partition)(handle) },
+            None => -1,
+        }
+    }
+    pub fn set_partition_property(
+        handle: WHV_PARTITION_HANDLE,
+        code: u32,
+        value: WhvPartitionProperty,
+    ) -> HRESULT {
+        match api() {
+            Some(a) => unsafe { (a.set_partition_property)(handle, code, value) },
+            None => -1,
+        }
+    }
+    pub fn map_gpa_range(
+        handle: WHV_PARTITION_HANDLE,
+        source: *mut u8,
+        gpa: u64,
+        size: u64,
+        flags: u32,
+    ) -> HRESULT {
+        match api() {
+            Some(a) => unsafe { (a.map_gpa_range)(handle, source, gpa, size, flags) },
+            None => -1,
+        }
+    }
+    pub fn create_virtual_processor(
+        handle: WHV_PARTITION_HANDLE,
+        index: u32,
+        flags: u32,
+    ) -> HRESULT {
+        match api() {
+            Some(a) => unsafe { (a.create_virtual_processor)(handle, index, flags) },
+            None => -1,
+        }
+    }
+    pub fn run_virtual_processor(
+        handle: WHV_PARTITION_HANDLE,
+        index: u32,
+        context: *mut WhvRunVpExitContext,
+        size: u32,
+    ) -> HRESULT {
+        match api() {
+            Some(a) => unsafe { (a.run_virtual_processor)(handle, index, context, size) },
+            None => -1,
+        }
+    }
+    pub fn set_virtual_processor_reg(
+        handle: WHV_PARTITION_HANDLE,
+        index: u32,
+        name: u32,
+        value: *const core::ffi::c_void,
+        size: u32,
+    ) -> HRESULT {
+        match api() {
+            Some(a) => unsafe { (a.set_virtual_processor_reg)(handle, index, name, value, size) },
+            None => -1,
+        }
     }
 }
 
@@ -175,7 +290,7 @@ impl WhpHypervisor {
             #[cfg(windows)]
             if !raw::library_available() {
                 return Err(AvmError::Hypervisor(
-                    "WinHvPlatform.dll 加载失败：请启用 Windows 功能「虚拟机平台」（doctor 检测）"
+                    "WinHvPlatform.dll 加载/符号解析失败：请启用 Windows 功能「虚拟机平台」并确认 Hyper-V 驱动正常（doctor 检测）"
                         .into(),
                 ));
             }
@@ -203,10 +318,7 @@ impl Hypervisor for WhpHypervisor {
         #[cfg(windows)]
         unsafe {
             let mut handle: WHV_PARTITION_HANDLE = std::ptr::null_mut();
-            hr_ok(
-                "WinHvCreatePartition",
-                raw::WinHvCreatePartition(&mut handle),
-            )?;
+            hr_ok("WinHvCreatePartition", raw::create_partition(&mut handle))?;
 
             let mut prop = WhvPartitionProperty {
                 value: vcpus as u64,
@@ -214,7 +326,7 @@ impl Hypervisor for WhpHypervisor {
             };
             hr_ok(
                 "WinHvSetPartitionProperty(PROCESSOR_COUNT)",
-                raw::WinHvSetPartitionProperty(
+                raw::set_partition_property(
                     handle,
                     WHV_PARTITION_PROPERTY_CODE_PROCESSOR_COUNT,
                     prop,
@@ -224,17 +336,13 @@ impl Hypervisor for WhpHypervisor {
             prop.value = memory_mib * 1024 * 1024;
             hr_ok(
                 "WinHvSetPartitionProperty(MEMORY_BYTES)",
-                raw::WinHvSetPartitionProperty(
-                    handle,
-                    WHV_PARTITION_PROPERTY_CODE_MEMORY_BYTES,
-                    prop,
-                ),
+                raw::set_partition_property(handle, WHV_PARTITION_PROPERTY_CODE_MEMORY_BYTES, prop),
             )?;
 
             for i in 0..vcpus {
                 hr_ok(
                     "WinHvCreateVirtualProcessor",
-                    raw::WinHvCreateVirtualProcessor(handle, i, 0),
+                    raw::create_virtual_processor(handle, i, 0),
                 )?;
             }
 
@@ -262,7 +370,7 @@ impl Drop for WhpPartition {
     fn drop(&mut self) {
         #[cfg(windows)]
         unsafe {
-            let _ = raw::WinHvDeletePartition(self.handle);
+            let _ = raw::delete_partition(self.handle);
         }
     }
 }
@@ -282,7 +390,7 @@ impl Partition for WhpPartition {
             let (ptr, len) = (host.as_mut_ptr(), host.len() as u64);
             hr_ok(
                 "WinHvMapGpaRange",
-                raw::WinHvMapGpaRange(self.handle, ptr, gpa, len, RWX),
+                raw::map_gpa_range(self.handle, ptr, gpa, len, RWX),
             )?;
         }
 
@@ -306,7 +414,7 @@ impl Partition for WhpPartition {
             let mut ctx = WhvRunVpExitContext::default();
             hr_ok(
                 "WinHvRunVirtualProcessor",
-                raw::WinHvRunVirtualProcessor(
+                raw::run_virtual_processor(
                     self.handle,
                     vcpu,
                     &mut ctx,
@@ -344,7 +452,7 @@ impl Partition for WhpPartition {
         unsafe {
             hr_ok(
                 "WinHvSetVirtualProcessorReg(RIP)",
-                raw::WinHvSetVirtualProcessorReg(
+                raw::set_virtual_processor_reg(
                     self.handle,
                     vcpu,
                     WHvX64RegisterRip,
@@ -354,7 +462,7 @@ impl Partition for WhpPartition {
             )?;
             hr_ok(
                 "WinHvSetVirtualProcessorReg(RSP)",
-                raw::WinHvSetVirtualProcessorReg(
+                raw::set_virtual_processor_reg(
                     self.handle,
                     vcpu,
                     WHvX64RegisterRsp,
