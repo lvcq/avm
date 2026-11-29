@@ -121,6 +121,14 @@ pub(crate) mod raw {
         u32,
     ) -> HRESULT;
 
+    type FnSetVirtualProcessorRegisters = unsafe extern "system" fn(
+        WHV_PARTITION_HANDLE,
+        u32,
+        *const u32,
+        *const u64,
+        u32,
+    ) -> HRESULT;
+
     struct WhpApi {
         create_partition: FnCreatePartition,
         delete_partition: FnDeletePartition,
@@ -128,7 +136,9 @@ pub(crate) mod raw {
         map_gpa_range: FnMapGpaRange,
         create_virtual_processor: FnCreateVirtualProcessor,
         run_virtual_processor: FnRunVirtualProcessor,
-        set_virtual_processor_reg: FnSetVirtualProcessorReg,
+        /// 单数 WinHvSetVirtualProcessorReg 若存在则优先；否则复数 + count=1 兜底
+        set_virtual_processor_reg: Option<FnSetVirtualProcessorReg>,
+        set_virtual_processor_registers: Option<FnSetVirtualProcessorRegisters>,
     }
 
     static API: OnceLock<Option<WhpApi>> = OnceLock::new();
@@ -151,13 +161,14 @@ pub(crate) mod raw {
         let create_vp = get!("WinHvCreateVirtualProcessor");
         let run_vp = get!("WinHvRunVirtualProcessor");
         let set_reg = get!("WinHvSetVirtualProcessorReg");
+        let set_regs = get!("WinHvSetVirtualProcessorRegisters");
         if create.is_null()
             || delete.is_null()
             || set_prop.is_null()
             || map.is_null()
             || create_vp.is_null()
             || run_vp.is_null()
-            || set_reg.is_null()
+            || (set_reg.is_null() && set_regs.is_null())
         {
             return None;
         }
@@ -452,23 +463,11 @@ impl Partition for WhpPartition {
         unsafe {
             hr_ok(
                 "WinHvSetVirtualProcessorReg(RIP)",
-                raw::set_virtual_processor_reg(
-                    self.handle,
-                    vcpu,
-                    WHvX64RegisterRip,
-                    &rip as *const u64 as *const core::ffi::c_void,
-                    8,
-                ),
+                raw::set_virtual_processor_reg(self.handle, vcpu, WHvX64RegisterRip, rip),
             )?;
             hr_ok(
                 "WinHvSetVirtualProcessorReg(RSP)",
-                raw::set_virtual_processor_reg(
-                    self.handle,
-                    vcpu,
-                    WHvX64RegisterRsp,
-                    &rsp as *const u64 as *const core::ffi::c_void,
-                    8,
-                ),
+                raw::set_virtual_processor_reg(self.handle, vcpu, WHvX64RegisterRsp, rsp),
             )?;
         }
 
