@@ -63,6 +63,12 @@ virtio-queue = "0.18"
 virtio-bindings = "0.2"
 # rutabaga_gfx (git, M9)
 
+[patch.crates-io]
+# vm-memory 0.18 上游 bug：default 含 rawfd 且 io.rs unix 实现未 cfg 门控，Windows 编译失败。
+# 本地 vendored 修复：io.rs rawfd 门控加 unix；rawfd 在 Windows 合法（空实现）。
+# 上游修复后移除本 patch。详见 third_party/vm-memory/PATCH.md
+vm-memory = { path = "third_party/vm-memory" }
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
