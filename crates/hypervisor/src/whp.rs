@@ -85,7 +85,7 @@ impl Default for WhvRunVpExitContext {
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)]
-mod raw {
+pub(crate) mod raw {
     use super::*;
 
     #[link(name = "WinHvPlatform")]

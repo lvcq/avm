@@ -62,6 +62,7 @@ pub fn check_all() -> AvmResult<Vec<CheckItem>> {
         #[cfg(windows)]
         {
             use crate::whp::raw;
+            use crate::Hypervisor;
             // 1. WinHvPlatform.dll 可加载
             items.push(if raw::library_available() {
                 CheckItem::pass("WinHvPlatform.dll", "已找到")
