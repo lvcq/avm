@@ -1,0 +1,28 @@
+name: windows-build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build (release, Windows MSVC)
+        run: cargo build --release --workspace
+
+      - name: Test (Windows MSVC)
+        run: cargo test --workspace
+
+      - name: Warnings must be zero
+        run: cargo check --workspace 2>&1 | Out-String | Select-String -Pattern "^warning" -Quiet | ForEach-Object { if ($_) { exit 1 } else { exit 0 } }
