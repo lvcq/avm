@@ -32,12 +32,11 @@ jobs:
 
       - name: Push logs to ci-logs branch (失败时匿名可查)
         if: failure()
+        shell: pwsh
         run: |
           git config user.name "ci-bot"
           git config user.email "ci-bot@users.noreply.github.com"
-          git checkout -B ci-logs
-          git add check.log build.log test.log 2>$null
+          foreach ($f in 'check.log','build.log','test.log') { if (Test-Path $f) { git add $f } }
+          if (-not (git status --porcelain)) { Write-Host 'no logs to commit'; exit 0 }
           git commit -m "ci-logs: $env:GITHUB_SHA"
           git push -f origin ci-logs
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
