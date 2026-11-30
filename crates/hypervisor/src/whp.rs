@@ -366,7 +366,7 @@ impl Hypervisor for WhpHypervisor {
             let mut handle: WHV_PARTITION_HANDLE = std::ptr::null_mut();
             hr_ok("WHvCreatePartition", raw::create_partition(&mut handle))?;
 
-            let mut prop = WhvPartitionProperty {
+            let prop = WhvPartitionProperty {
                 value: vcpus as u64,
                 ..Default::default()
             };

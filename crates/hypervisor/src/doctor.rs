@@ -85,7 +85,7 @@ pub fn check_all() -> AvmResult<Vec<CheckItem>> {
                 Err(e) => {
                     // 二次探针：换属性码（ExtendedVmExits=0x1，值 0）区分
                     // 「句柄/进程级被拒」与「特定属性值无效」
-                    let alt = (|| {
+                    let alt = (|| unsafe {
                         let mut handle = std::ptr::null_mut();
                         let hr1 = raw::create_partition(&mut handle);
                         if hr1 != 0 {
