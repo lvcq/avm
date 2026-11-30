@@ -904,6 +904,27 @@ impl VirtioGpu {
             .resources
             .get(&res_id)
             .ok_or_else(|| AvmError::Device(format!("资源 {res_id} 不存在")))?;
+        let src_w = resource.width as usize;
+        let src_h = resource.height as usize;
+        // W9.4：3D 资源 flush 时先从后端拉取最新像素（线性 RGBA，w×h×4）
+        if resource.is_3d && src_w > 0 && src_h > 0 {
+            let len = src_w * src_h * PIXEL_SIZE;
+            let Some(b) = self.backend_3d.as_mut() else {
+                return Err(AvmError::Device("3D 资源 flush 需要后端".into()));
+            };
+            let data = b.read_resource(res_id, 0, len as u32)?;
+            let resource = self
+                .resources
+                .get_mut(&res_id)
+                .ok_or_else(|| AvmError::Device(format!("资源 {res_id} 不存在")))?;
+            if data.len() >= len {
+                resource.image.copy_from_slice(&data[..len]);
+            }
+        }
+        let resource = self
+            .resources
+            .get(&res_id)
+            .ok_or_else(|| AvmError::Device(format!("资源 {res_id} 不存在")))?;
         // 矩形与显示区求交
         let x0 = rect.x.min(DISPLAY_WIDTH);
         let y0 = rect.y.min(DISPLAY_HEIGHT);
@@ -913,10 +934,10 @@ impl VirtioGpu {
             return Ok(()); // 空矩形：无事发生
         }
         let dst_stride = DISPLAY_WIDTH as usize * PIXEL_SIZE;
-        let src_stride = resource.width as usize * PIXEL_SIZE;
+        let src_stride = src_w * PIXEL_SIZE;
         for row in y0..y1 {
             let sy = (row - rect.y) as usize;
-            if sy >= resource.height as usize {
+            if sy >= src_h {
                 break;
             }
             let sx = (x0 - rect.x) as usize;
@@ -1306,6 +1327,7 @@ mod tests {
         submitted: std::sync::Arc<std::sync::Mutex<Vec<(u32, Vec<u8>)>>>,
         blobs: std::sync::Arc<std::sync::Mutex<Vec<(u32, u64, u32, u32)>>>,
         reads: std::sync::Arc<std::sync::Mutex<Vec<(u32, u32, u32)>>>,
+        pixels: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
     }
 
     impl Mock3D {
@@ -1315,6 +1337,7 @@ mod tests {
                 submitted: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 blobs: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 reads: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                pixels: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             }
         }
     }
@@ -1372,8 +1395,14 @@ mod tests {
             Ok(())
         }
         fn read_resource(&mut self, res_id: u32, offset: u32, len: u32) -> AvmResult<Vec<u8>> {
-            // 可识别的回读模式：offset 作为填充字节，验证设备层回填路径
+            // 可识别的回读模式：有 pixels 用 pixels，否则 offset 作为填充字节
             self.reads.lock().unwrap().push((res_id, offset, len));
+            let px = self.pixels.lock().unwrap();
+            if !px.is_empty() {
+                let mut out = px.clone();
+                out.resize(len as usize, 0);
+                return Ok(out);
+            }
             Ok(vec![offset as u8; len as usize])
         }
         fn map_info(&mut self, res_id: u32) -> AvmResult<u32> {
@@ -1601,6 +1630,79 @@ mod tests {
             read_resp(mem.as_ref(), RESP),
             VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID
         );
+    }
+
+    #[test]
+    fn flush_3d_resource_pulls_pixels_from_backend() {
+        let mock = Mock3D::new();
+        // 后端像素模式：0xC8 填满（16×8×4 = 512 字节）
+        *mock.pixels.lock().unwrap() = vec![0xC8u8; 16 * 8 * 4];
+        let reads = mock.reads.clone();
+        let mut dev = VirtioGpu::new();
+        let mem = make_mem();
+        dev.setup_ctrl_queue(mem.as_ref()).unwrap();
+        dev.set_backend_3d(Box::new(mock));
+
+        // CREATE_3D res=3，64×32（大于 flush 矩形，验证矩形拉取路径）
+        let mut p = Vec::new();
+        for v in [3u32, 1, FORMAT_B8G8R8A8_UNORM, 0, 16, 8, 1, 1, 1, 1, 0] {
+            p.extend_from_slice(&v.to_le_bytes());
+        }
+        command_ctx(
+            mem.as_ref(),
+            VIRTIO_GPU_CMD_RESOURCE_CREATE_3D,
+            0,
+            &p,
+            PAYLOAD,
+            RESP,
+            32,
+        );
+        dev.process_ctrl_queue(mem.as_ref()).unwrap();
+
+        // SET_SCANOUT(0, 3)
+        let mut sp = Vec::new();
+        sp.extend_from_slice(&0u32.to_le_bytes());
+        sp.extend_from_slice(&3u32.to_le_bytes());
+        command_ctx(
+            mem.as_ref(),
+            VIRTIO_GPU_CMD_SET_SCANOUT,
+            0,
+            &sp,
+            PAYLOAD,
+            RESP,
+            32,
+        );
+        dev.process_ctrl_queue(mem.as_ref()).unwrap();
+        assert_eq!(read_resp(mem.as_ref(), RESP), VIRTIO_GPU_RESP_OK_NODATA);
+
+        // RESOURCE_FLUSH rect 16×8 → 应先从后端拉取 16×8×4 字节
+        let mut fp = Vec::new();
+        fp.extend_from_slice(&0u32.to_le_bytes());
+        fp.extend_from_slice(&0u32.to_le_bytes());
+        fp.extend_from_slice(&16u32.to_le_bytes());
+        fp.extend_from_slice(&8u32.to_le_bytes());
+        fp.extend_from_slice(&3u32.to_le_bytes());
+        command_ctx(
+            mem.as_ref(),
+            VIRTIO_GPU_CMD_RESOURCE_FLUSH,
+            0,
+            &fp,
+            PAYLOAD,
+            RESP,
+            32,
+        );
+        dev.process_ctrl_queue(mem.as_ref()).unwrap();
+        assert_eq!(read_resp(mem.as_ref(), RESP), VIRTIO_GPU_RESP_OK_NODATA);
+        assert_eq!(reads.lock().unwrap().as_slice(), &[(3u32, 0u32, 512u32)]);
+        // framebuffer 前 8 行前 16 像素全是 0xC8
+        let stride = 800usize * 4;
+        for row in 0..8usize {
+            let line = &dev.framebuffer()[row * stride..row * stride + 16 * 4];
+            assert!(
+                line.iter().all(|&x| x == 0xC8),
+                "row {row} 未被 3D flush 填充"
+            );
+        }
     }
 
     #[test]
