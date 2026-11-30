@@ -20,7 +20,21 @@ pub struct VmDto {
     pub state: String,
 }
 
-/// APK 安装结果。
+/// 镜像状态快照。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageStatus {
+    pub name: String,
+    pub label: String,
+    /// missing / downloading / ready / failed
+    pub status: String,
+    pub received: u64,
+    pub total: u64,
+    pub files: Vec<String>,
+    pub note: String,
+    pub error: String,
+}
+
+/// 镜像管理结果（M5e）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApkInstallResult {
     /// APK 包含的 ABI 列表。
@@ -53,6 +67,69 @@ impl Client {
             .into_json()
             .map_err(|e| AvmError::Ipc(format!("health 响应解析失败：{e}")))?;
         Ok(r["status"].as_str().unwrap_or_default().to_string())
+    }
+
+    /// GET /images → 镜像清单与状态。
+    pub fn list_images(&self) -> AvmResult<Vec<ImageStatus>> {
+        let r: serde_json::Value = self
+            .agent
+            .get(&format!("{}/images", self.base))
+            .call()
+            .map_err(Self::map_err)?
+            .into_json()
+            .map_err(|e| AvmError::Ipc(format!("镜像列表解析失败：{e}")))?;
+        let mut out = Vec::new();
+        if let Some(arr) = r["images"].as_array() {
+            for it in arr {
+                let d = &it["detail"];
+                out.push(ImageStatus {
+                    name: it["name"].as_str().unwrap_or_default().into(),
+                    label: it["label"].as_str().unwrap_or_default().into(),
+                    status: it["status"].as_str().unwrap_or_default().into(),
+                    received: d["received"].as_u64().unwrap_or(0),
+                    total: d["total"].as_u64().unwrap_or(0),
+                    files: d["files"]
+                        .as_array()
+                        .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+                        .unwrap_or_default(),
+                    note: d["note"].as_str().unwrap_or_default().into(),
+                    error: d["error"].as_str().unwrap_or_default().into(),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// POST /images/{name}/download → 后台下载。
+    pub fn download_image(&self, name: &str) -> AvmResult<()> {
+        self.agent
+            .post(&format!("{}/images/{name}/download", self.base))
+            .call()
+            .map_err(|e| match e {
+                ureq::Error::Status(code, resp) => {
+                    let mut msg = format!("HTTP {code}");
+                    if let Ok(t) = resp.into_string() {
+                        msg.push_str(&format!("：{t}"));
+                    }
+                    AvmError::Ipc(msg)
+                }
+                other => AvmError::Ipc(format!("daemon 请求失败：{other}")),
+            })?;
+        Ok(())
+    }
+
+    /// POST /images/{name}/import：本地导入 ISO。
+    pub fn import_image(&self, name: &str, path: &std::path::Path) -> AvmResult<String> {
+        let resp = self
+            .agent
+            .post(&format!("{}/images/{name}/import", self.base))
+            .set("content-type", "text/plain")
+            .send_string(&path.display().to_string())
+            .map_err(Self::map_err)?;
+        let r: serde_json::Value = resp
+            .into_json()
+            .map_err(|e| AvmError::Ipc(format!("导入响应解析失败：{e}")))?;
+        Ok(r["note"].as_str().unwrap_or_default().to_string())
     }
 
     /// POST /apk/install：上传 APK 原始字节，返回 {abi, houdini, output}。

@@ -4,10 +4,13 @@ use std::net::SocketAddr;
 
 use avm_api::VmStore;
 use avm_core::AvmResult;
+use std::path::Path;
+use std::sync::Arc;
 
 pub mod adb;
 pub mod apk;
 pub mod bridge;
+pub mod image;
 
 /// 启动 daemon HTTP 服务（阻塞当前线程；内部自建 tokio runtime）。
 pub fn run_daemon(listen: SocketAddr) -> AvmResult<()> {
@@ -16,6 +19,93 @@ pub fn run_daemon(listen: SocketAddr) -> AvmResult<()> {
         .build()
         .map_err(|e| avm_core::AvmError::Ipc(format!("tokio runtime 构建失败：{e}")))?;
     rt.block_on(serve(listen))
+}
+
+/// 镜像管理路由（挂进 daemon 路由）。
+///
+/// - `GET  /images`                     → 清单 + 状态快照
+/// - `POST /images/{name}/download`     → 后台下载（多源轮询 + 续传）
+/// - `POST /images/{name}/import`       → 本地导入（body = 本地路径 JSON/纯文本）
+pub fn image_routes() -> axum::Router {
+    use axum::routing::{get, post};
+    axum::Router::new()
+        .route("/images", get(list_images))
+        .route("/images/{name}/download", post(download_image))
+        .route("/images/{name}/import", post(import_image))
+}
+
+fn image_store() -> &'static Arc<image::ImageStore> {
+    static STORE: std::sync::OnceLock<Arc<image::ImageStore>> = std::sync::OnceLock::new();
+    STORE.get_or_init(|| {
+        image::ImageStore::new().unwrap_or_else(|e| {
+            avm_core::log::warn(&format!("镜像存储初始化失败（将不可用）：{e}"));
+            panic!("ImageStore init failed")
+        })
+    })
+}
+
+async fn list_images() -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let snap: Vec<serde_json::Value> = image_store()
+        .snapshot()
+        .into_iter()
+        .map(|(name, label, st)| {
+            let (status, detail) = match st {
+                image::ImageState::Missing => ("missing", serde_json::json!({})),
+                image::ImageState::Downloading { received, total } => (
+                    "downloading",
+                    serde_json::json!({ "received": received, "total": total }),
+                ),
+                image::ImageState::Ready { files, note } => {
+                    ("ready", serde_json::json!({ "files": files, "note": note }))
+                }
+                image::ImageState::Failed(msg) => ("failed", serde_json::json!({ "error": msg })),
+            };
+            serde_json::json!({ "name": name, "label": label, "status": status, "detail": detail })
+        })
+        .collect();
+    (
+        axum::http::StatusCode::OK,
+        serde_json::json!({ "images": snap }).to_string(),
+    )
+        .into_response()
+}
+
+async fn download_image(
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    match image_store().start_download(&name) {
+        Ok(()) => (
+            StatusCode::ACCEPTED,
+            serde_json::json!({ "started": true, "name": name }).to_string(),
+        )
+            .into_response(),
+        Err(e) => (StatusCode::CONFLICT, format!("{e}")).into_response(),
+    }
+}
+
+async fn import_image(
+    axum::extract::Path(name): axum::extract::Path<String>,
+    body: String,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    let src = body.trim().trim_matches('"').to_string();
+    let store = Arc::clone(image_store());
+    let r = tokio::task::spawn_blocking(move || store.import_local(&name, Path::new(&src)))
+        .await
+        .map_err(|e| format!("{e}"))
+        .and_then(|r| r.map_err(|e| e.to_string()));
+    match r {
+        Ok(note) => (
+            StatusCode::OK,
+            serde_json::json!({ "imported": true, "note": note }).to_string(),
+        )
+            .into_response(),
+        Err(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
+    }
 }
 
 /// APK 安装相关路由（挂进 daemon 路由）。
@@ -68,7 +158,9 @@ pub async fn serve(listen: SocketAddr) -> AvmResult<()> {
     avm_core::log::init_from_env();
     avm_core::log::info(&format!("avmd 启动，监听 {listen}"));
     let store = VmStore::shared();
-    let app = avm_api::router(store).merge(apk_routes());
+    let app = avm_api::router(store)
+        .merge(apk_routes())
+        .merge(image_routes());
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .map_err(|e| avm_core::AvmError::Ipc(format!("监听 {listen} 失败：{e}")))?;
@@ -106,6 +198,79 @@ mod apk_route_tests {
         let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(v["houdini"], serde_json::json!(false));
         assert_eq!(v["output"], serde_json::json!("Success"));
+    }
+}
+
+#[cfg(test)]
+mod image_route_tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn image_list_and_import_end_to_end() {
+        // 隔离镜像目录 + 复用 image.rs 测试里的 ISO 夹具
+        let dir = std::env::temp_dir().join("avm-imgstore-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("AVM_IMAGES_DIR", &dir);
+
+        let app = apk_routes().merge(image_routes());
+        use tower::ServiceExt;
+
+        // 1. 列表：初始 missing
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/images")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["images"][0]["name"], "androidx86-8.1-r6");
+        assert_eq!(v["images"][0]["status"], "missing");
+
+        // 2. 本地导入合成 ISO
+        let iso = image::tests::build_iso(&[
+            ("bzImage", vec![1u8; 5000]),
+            ("initrd.img", vec![2u8; 300]),
+            ("ramdisk.img", vec![3u8; 70000]),
+        ]);
+        let iso_path = dir.join("synthetic.iso");
+        std::fs::write(&iso_path, iso).unwrap();
+        let resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/images/androidx86-8.1-r6/import")
+                    .header("content-type", "text/plain")
+                    .body(axum::body::Body::from(iso_path.display().to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["imported"], serde_json::json!(true));
+
+        // 3. 再次列表：ready
+        let app2 = apk_routes().merge(image_routes());
+        let resp = app2
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/images")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["images"][0]["status"], "ready");
     }
 }
 

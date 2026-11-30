@@ -176,6 +176,21 @@ impl Panel {
         Ok(())
     }
 
+    /// 镜像清单快照（M5e）。
+    pub fn images(&mut self) -> AvmResult<Vec<avm_client::ImageStatus>> {
+        self.client.list_images()
+    }
+
+    /// 触发镜像后台下载。
+    pub fn download_image(&mut self, name: &str) -> AvmResult<()> {
+        self.client.download_image(name)
+    }
+
+    /// 本地导入 ISO（国内无稳定外网源时的主路径）。
+    pub fn import_image(&mut self, name: &str, iso: &std::path::Path) -> AvmResult<String> {
+        self.client.import_image(name, iso)
+    }
+
     /// 安装 APK（M5d：读文件 → daemon /apk/install → ABI 检测 + pm install）。
     /// houdini=true 表示纯 ARM 包，需镜像带 libhoudini 翻译。
     pub fn install_apk(
