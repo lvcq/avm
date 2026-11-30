@@ -452,7 +452,7 @@ impl Partition for WhpPartition {
         }
 
         #[cfg(windows)]
-        {
+        unsafe {
             let mut ctx = WhvRunVpExitContext::default();
             hr_ok(
                 "WinHvRunVirtualProcessor",
