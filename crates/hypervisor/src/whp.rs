@@ -136,7 +136,7 @@ pub(crate) mod raw {
         map_gpa_range: FnMapGpaRange,
         create_virtual_processor: FnCreateVirtualProcessor,
         run_virtual_processor: FnRunVirtualProcessor,
-        /// 单数 WinHvSetVirtualProcessorReg 若存在则优先；否则复数 + count=1 兜底
+        /// 单数 WHvSetVirtualProcessorReg（历史上不存在）若存在则优先；否则复数 + count=1 兜底
         set_virtual_processor_reg: Option<FnSetVirtualProcessorReg>,
         set_virtual_processor_registers: Option<FnSetVirtualProcessorRegisters>,
     }
@@ -154,14 +154,14 @@ pub(crate) mod raw {
             };
         }
         // 宏内转闭包以保持类型推断：逐个取符号，任一缺失即整体失败
-        let create = get!("WinHvCreatePartition");
-        let delete = get!("WinHvDeletePartition");
-        let set_prop = get!("WinHvSetPartitionProperty");
-        let map = get!("WinHvMapGpaRange");
-        let create_vp = get!("WinHvCreateVirtualProcessor");
-        let run_vp = get!("WinHvRunVirtualProcessor");
-        let set_reg = get!("WinHvSetVirtualProcessorReg");
-        let set_regs = get!("WinHvSetVirtualProcessorRegisters");
+        let create = get!("WHvCreatePartition");
+        let delete = get!("WHvDeletePartition");
+        let set_prop = get!("WHvSetPartitionProperty");
+        let map = get!("WHvMapGpaRange");
+        let create_vp = get!("WHvCreateVirtualProcessor");
+        let run_vp = get!("WHvRunVirtualProcessor");
+        let set_reg = get!("WHvSetVirtualProcessorReg");
+        let set_regs = get!("WHvSetVirtualProcessorRegisters");
         if create.is_null()
             || delete.is_null()
             || set_prop.is_null()
