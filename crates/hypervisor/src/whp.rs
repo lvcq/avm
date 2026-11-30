@@ -25,9 +25,9 @@ use avm_core::{AvmError, AvmResult};
 pub type HRESULT = i32;
 pub type WHV_PARTITION_HANDLE = *mut core::ffi::c_void;
 
-/// 分区属性代码（winhvplatform.h）。
-pub const WHV_PARTITION_PROPERTY_CODE_PROCESSOR_COUNT: u32 = 0x0002;
-pub const WHV_PARTITION_PROPERTY_CODE_MEMORY_BYTES: u32 = 0x0007;
+/// 分区属性代码（WinHvPlatformDefs.h 官方值；网上转述常错，以此为准）。
+pub const WHV_PARTITION_PROPERTY_CODE_PROCESSOR_COUNT: u32 = 0x00001fff;
+// 注意：WHPX 没有 MemoryBytes 属性——内存由 WHvMapGpaRange 映射，勿造此属性。
 
 /// 分区属性联合的最小表示（我们只用第一个 u64 字段）。
 #[repr(C)]
@@ -38,10 +38,11 @@ pub struct WhvPartitionProperty {
 }
 
 /// GPR / 段寄存器名子集（winhvemulation）。
-pub const WHvX64RegisterRax: u32 = 0x00004000;
-pub const WHvX64RegisterRip: u32 = 0x00004002;
-pub const WHvX64RegisterRsp: u32 = 0x00004003;
-pub const WHvX64RegisterCs: u32 = 0x00005002;
+pub const WHvX64RegisterRax: u32 = 0x00000000;
+pub const WHvX64RegisterRip: u32 = 0x00000010;
+pub const WHvX64RegisterRflags: u32 = 0x00000011;
+pub const WHvX64RegisterRsp: u32 = 0x00000004;
+pub const WHvX64RegisterCs: u32 = 0x00000013;
 
 /// 段寄存器描述。
 #[repr(C)]
@@ -102,7 +103,7 @@ pub(crate) mod raw {
     type FnCreatePartition = unsafe extern "system" fn(*mut WHV_PARTITION_HANDLE) -> HRESULT;
     type FnDeletePartition = unsafe extern "system" fn(WHV_PARTITION_HANDLE) -> HRESULT;
     type FnSetPartitionProperty =
-        unsafe extern "system" fn(WHV_PARTITION_HANDLE, u32, WhvPartitionProperty) -> HRESULT;
+        unsafe extern "system" fn(WHV_PARTITION_HANDLE, u32, *const WhvPartitionProperty) -> HRESULT;
     type FnMapGpaRange =
         unsafe extern "system" fn(WHV_PARTITION_HANDLE, *mut u8, u64, u64, u32) -> HRESULT;
     type FnCreateVirtualProcessor =
@@ -235,7 +236,7 @@ pub(crate) mod raw {
     pub unsafe fn set_partition_property(
         handle: WHV_PARTITION_HANDLE,
         code: u32,
-        value: WhvPartitionProperty,
+        value: &WhvPartitionProperty,
     ) -> HRESULT {
         match api() {
             Some(a) => unsafe { (a.set_partition_property)(handle, code, value) },
@@ -360,30 +361,24 @@ impl Hypervisor for WhpHypervisor {
         #[cfg(windows)]
         unsafe {
             let mut handle: WHV_PARTITION_HANDLE = std::ptr::null_mut();
-            hr_ok("WinHvCreatePartition", raw::create_partition(&mut handle))?;
+            hr_ok("WHvCreatePartition", raw::create_partition(&mut handle))?;
 
             let mut prop = WhvPartitionProperty {
                 value: vcpus as u64,
                 ..Default::default()
             };
             hr_ok(
-                "WinHvSetPartitionProperty(PROCESSOR_COUNT)",
+                "WHvSetPartitionProperty(PROCESSOR_COUNT)",
                 raw::set_partition_property(
                     handle,
                     WHV_PARTITION_PROPERTY_CODE_PROCESSOR_COUNT,
-                    prop,
+                    &prop,
                 ),
-            )?;
-
-            prop.value = memory_mib * 1024 * 1024;
-            hr_ok(
-                "WinHvSetPartitionProperty(MEMORY_BYTES)",
-                raw::set_partition_property(handle, WHV_PARTITION_PROPERTY_CODE_MEMORY_BYTES, prop),
             )?;
 
             for i in 0..vcpus {
                 hr_ok(
-                    "WinHvCreateVirtualProcessor",
+                    "WHvCreateVirtualProcessor",
                     raw::create_virtual_processor(handle, i, 0),
                 )?;
             }
@@ -431,7 +426,7 @@ impl Partition for WhpPartition {
             const RWX: u32 = 1 | 2 | 4;
             let (ptr, len) = (host.as_mut_ptr(), host.len() as u64);
             hr_ok(
-                "WinHvMapGpaRange",
+                "WHvMapGpaRange",
                 raw::map_gpa_range(self.handle, ptr, gpa, len, RWX),
             )?;
         }
@@ -455,7 +450,7 @@ impl Partition for WhpPartition {
         unsafe {
             let mut ctx = WhvRunVpExitContext::default();
             hr_ok(
-                "WinHvRunVirtualProcessor",
+                "WHvRunVirtualProcessor",
                 raw::run_virtual_processor(
                     self.handle,
                     vcpu,
@@ -493,11 +488,11 @@ impl Partition for WhpPartition {
         #[cfg(windows)]
         {
             hr_ok(
-                "WinHvSetVirtualProcessorReg(RIP)",
+                "WHvSetVirtualProcessorRegisters(RIP)",
                 raw::set_virtual_processor_reg(self.handle, vcpu, WHvX64RegisterRip, rip),
             )?;
             hr_ok(
-                "WinHvSetVirtualProcessorReg(RSP)",
+                "WHvSetVirtualProcessorRegisters(RSP)",
                 raw::set_virtual_processor_reg(self.handle, vcpu, WHvX64RegisterRsp, rsp),
             )?;
         }
