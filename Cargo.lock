@@ -75,6 +75,7 @@ dependencies = [
  "avm-api",
  "avm-client",
  "avm-core",
+ "avm-devices",
  "axum",
  "tokio",
 ]

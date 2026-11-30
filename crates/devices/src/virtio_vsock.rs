@@ -185,6 +185,54 @@ impl VsockBackend for LoopbackVsock {
     }
 }
 
+/// 通道型后端：guest→host 包从 outbound 队列取走，host→guest 包注入 inbound。
+/// 供 daemon 桥接线程与设备共享（Arc 克隆两侧句柄）。
+#[derive(Clone)]
+pub struct ChanVsockBackend {
+    inner: std::sync::Arc<VsockChanInner>,
+}
+
+#[derive(Default)]
+struct VsockChanInner {
+    inbound: std::sync::Mutex<std::collections::VecDeque<VsockPacket>>,
+    outbound: std::sync::Mutex<std::collections::VecDeque<VsockPacket>>,
+}
+
+impl ChanVsockBackend {
+    pub fn new() -> Self {
+        Self {
+            inner: std::sync::Arc::new(VsockChanInner::default()),
+        }
+    }
+
+    /// host→guest：注入一个包（桥接线程序）。
+    pub fn inject(&self, pkt: VsockPacket) {
+        self.inner.inbound.lock().unwrap().push_back(pkt);
+    }
+
+    /// guest→host：取走一个包（桥接线程序）；无包返回 None。
+    pub fn pop(&self) -> Option<VsockPacket> {
+        self.inner.outbound.lock().unwrap().pop_front()
+    }
+}
+
+impl Default for ChanVsockBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VsockBackend for ChanVsockBackend {
+    fn send(&mut self, pkt: &VsockPacket) -> AvmResult<()> {
+        self.inner.outbound.lock().unwrap().push_back(pkt.clone());
+        Ok(())
+    }
+
+    fn recv(&mut self) -> Option<VsockPacket> {
+        self.inner.inbound.lock().unwrap().pop_front()
+    }
+}
+
 fn build_queue(
     mem: &GuestMemoryMmap,
     desc_addr: u64,

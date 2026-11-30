@@ -9,6 +9,7 @@ avm-api = { workspace = true }
 tokio = { workspace = true }
 axum = { workspace = true }
 avm-core = { workspace = true }
+avm-devices = { path = "../devices" }
 
 [dev-dependencies]
 avm-client = { workspace = true }

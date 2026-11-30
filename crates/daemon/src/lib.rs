@@ -5,6 +5,8 @@ use std::net::SocketAddr;
 use avm_api::VmStore;
 use avm_core::AvmResult;
 
+pub mod bridge;
+
 /// 启动 daemon HTTP 服务（阻塞当前线程；内部自建 tokio runtime）。
 pub fn run_daemon(listen: SocketAddr) -> AvmResult<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
