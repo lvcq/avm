@@ -100,8 +100,45 @@ pub fn check_all() -> AvmResult<Vec<CheckItem>> {
                             "diag-v2：handle={:p} code=0x{:x} value={} ptr={:p} setprop hr=0x{hr2:08x}",
                             handle, 0x00001fffu32, prop.value, &prop as *const _
                         );
-                        let _ = raw::delete_partition(handle);
-                        detail
+                        // diag-v3：进程内 A/B——绕开 raw 模块，用 whvtest 同款
+                        // 直连方式（LoadLibraryA+GetProcAddress+transmute）再调一次
+                        #[cfg(windows)]
+                        {
+                            unsafe extern "system" {
+                                fn LoadLibraryA(name: *const u8) -> *mut core::ffi::c_void;
+                                fn GetProcAddress(
+                                    lib: *mut core::ffi::c_void,
+                                    name: *const u8,
+                                ) -> *mut core::ffi::c_void;
+                                fn GetModuleFileNameA(
+                                    lib: *mut core::ffi::c_void,
+                                    buf: *mut u8,
+                                    len: u32,
+                                ) -> u32;
+                            }
+                            let lib = LoadLibraryA(b"WinHvPlatform.dll\0".as_ptr());
+                            let mut path = [0u8; 512];
+                            let n = GetModuleFileNameA(lib, path.as_mut_ptr(), 512);
+                            let path_str = String::from_utf8_lossy(&path[..n as usize]).to_string();
+                            let get = |nm: &str| {
+                                GetProcAddress(lib, format!("{nm}\0").as_ptr() as *const u8)
+                            };
+                            type FnSetP = unsafe extern "system" fn(
+                                *mut core::ffi::c_void,
+                                u32,
+                                *const crate::whp::WhvPartitionProperty,
+                            )
+                                -> i32;
+                            let setp: FnSetP = std::mem::transmute(get("WHvSetPartitionProperty"));
+                            let hr3 = setp(handle, 0x00001fff, &prop);
+                            return format!(
+                                "{detail}；diag-v3：dll={path_str} 直连setprop hr=0x{hr3:08x}"
+                            );
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            detail
+                        }
                     })();
                     items.push(CheckItem::fail("WHPX 分区", format!("{e}；{alt}")));
                 }
