@@ -83,23 +83,25 @@ pub fn check_all() -> AvmResult<Vec<CheckItem>> {
                     ));
                 }
                 Err(e) => {
-                    // 二次探针：换属性码（ExtendedVmExits=0x1，值 0）区分
-                    // 「句柄/进程级被拒」与「特定属性值无效」
+                    // diag-v2：完全镜像独立最小复现（0x1fff / 值 1 / 64B 结构），
+                    // 并打印全部实参，用于与 whvtest 逐字节对照
                     let alt = (|| unsafe {
                         let mut handle = std::ptr::null_mut();
                         let hr1 = raw::create_partition(&mut handle);
                         if hr1 != 0 {
-                            return format!("备查：CreatePartition 也失败 hr=0x{hr1:08x}");
+                            return format!("diag-v2：CreatePartition 也失败 hr=0x{hr1:08x}");
                         }
-                        let prop = crate::whp::WhvPartitionProperty::default();
-                        let hr2 = raw::set_partition_property(handle, 0x1, &prop);
+                        let prop = crate::whp::WhvPartitionProperty {
+                            value: 1,
+                            ..Default::default()
+                        };
+                        let hr2 = raw::set_partition_property(handle, 0x00001fff, &prop);
+                        let detail = format!(
+                            "diag-v2：handle={:p} code=0x{:x} value={} ptr={:p} setprop hr=0x{hr2:08x}",
+                            handle, 0x00001fffu32, prop.value, &prop as *const _
+                        );
                         let _ = raw::delete_partition(handle);
-                        if hr2 == 0 {
-                            "备查：ExtendedVmExits(0x1) 属性设置成功——只有 PROCESSOR_COUNT 被拒"
-                                .into()
-                        } else {
-                            format!("备查：ExtendedVmExits 也失败 hr=0x{hr2:08x}（进程级被拒）")
-                        }
+                        detail
                     })();
                     items.push(CheckItem::fail("WHPX 分区", format!("{e}；{alt}")));
                 }
