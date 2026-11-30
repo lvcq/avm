@@ -102,8 +102,11 @@ pub(crate) mod raw {
 
     type FnCreatePartition = unsafe extern "system" fn(*mut WHV_PARTITION_HANDLE) -> HRESULT;
     type FnDeletePartition = unsafe extern "system" fn(WHV_PARTITION_HANDLE) -> HRESULT;
-    type FnSetPartitionProperty =
-        unsafe extern "system" fn(WHV_PARTITION_HANDLE, u32, *const WhvPartitionProperty) -> HRESULT;
+    type FnSetPartitionProperty = unsafe extern "system" fn(
+        WHV_PARTITION_HANDLE,
+        u32,
+        *const WhvPartitionProperty,
+    ) -> HRESULT;
     type FnMapGpaRange =
         unsafe extern "system" fn(WHV_PARTITION_HANDLE, *mut u8, u64, u64, u32) -> HRESULT;
     type FnCreateVirtualProcessor =

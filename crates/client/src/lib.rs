@@ -90,7 +90,11 @@ impl Client {
                     total: d["total"].as_u64().unwrap_or(0),
                     files: d["files"]
                         .as_array()
-                        .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                                .collect()
+                        })
                         .unwrap_or_default(),
                     note: d["note"].as_str().unwrap_or_default().into(),
                     error: d["error"].as_str().unwrap_or_default().into(),
