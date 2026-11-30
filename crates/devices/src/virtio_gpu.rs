@@ -44,13 +44,39 @@ pub const VIRTIO_GPU_CMD_RESOURCE_UNREF: u32 = 0x0102;
 pub const VIRTIO_GPU_CMD_SET_SCANOUT: u32 = 0x0103;
 pub const VIRTIO_GPU_CMD_RESOURCE_FLUSH: u32 = 0x0104;
 pub const VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING: u32 = 0x0106;
-pub const VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D: u32 = 0x0109;
+/// W9.1 修正：真实 uapi 为 0x0105（0x0109 是 GET_CAPSET），guest 真内核驱动按此路由
+pub const VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D: u32 = 0x0105;
+/// capset 查询（W9.1）
+pub const VIRTIO_GPU_CMD_GET_CAPSET_INFO: u32 = 0x0108;
+pub const VIRTIO_GPU_CMD_GET_CAPSET: u32 = 0x0109;
+pub const VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB: u32 = 0x010c;
+
+/// 3D 命令（uapi virtio_gpu.h 0x0200 段，W9.1）
+pub const VIRTIO_GPU_CMD_CTX_CREATE: u32 = 0x0200;
+pub const VIRTIO_GPU_CMD_CTX_DESTROY: u32 = 0x0201;
+pub const VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE: u32 = 0x0202;
+pub const VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE: u32 = 0x0203;
+pub const VIRTIO_GPU_CMD_RESOURCE_CREATE_3D: u32 = 0x0204;
+pub const VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D: u32 = 0x0205;
+pub const VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D: u32 = 0x0206;
+pub const VIRTIO_GPU_CMD_SUBMIT_3D: u32 = 0x0207;
+pub const VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB: u32 = 0x0208;
+pub const VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB: u32 = 0x0209;
+
+/// capset id（uapi）
+pub const VIRTIO_GPU_CAPSET_VIRGL: u32 = 1;
+pub const VIRTIO_GPU_CAPSET_VIRGL2: u32 = 2;
+pub const VIRTIO_GPU_CAPSET_GFXSTREAM: u32 = 3;
+pub const VIRTIO_GPU_CAPSET_VENUS: u32 = 4;
 
 // ---- 响应码 ----
 pub const VIRTIO_GPU_RESP_OK_NODATA: u32 = 0x1100;
 pub const VIRTIO_GPU_RESP_OK_DISPLAY_INFO: u32 = 0x1101;
+pub const VIRTIO_GPU_RESP_OK_CAPSET_INFO: u32 = 0x1102;
+pub const VIRTIO_GPU_RESP_OK_CAPSET: u32 = 0x1103;
 pub const VIRTIO_GPU_RESP_ERR_UNSPEC: u32 = 0x1200;
 pub const VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID: u32 = 0x1203;
+pub const VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID: u32 = 0x1204;
 pub const VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER: u32 = 0x1205;
 
 fn vq_err(e: VqError) -> AvmError {
@@ -130,6 +156,8 @@ struct GpuResource {
     backing: Option<Vec<(u64, u32)>>,
     /// host 镜像（RGBA）。
     image: Vec<u8>,
+    /// 3D 资源（CREATE_3D 创建，图像内容来自 3D 后端而非 backing 拷贝）。
+    is_3d: bool,
 }
 
 impl GpuResource {
@@ -139,14 +167,54 @@ impl GpuResource {
             height,
             backing: None,
             image: vec![0; width as usize * height as usize * PIXEL_SIZE],
+            is_3d: false,
         }
     }
+
+    /// 3D 资源：host 镜像由后端填充（W9.1 阶段先留空缓冲）。
+    fn new_3d(width: u32, height: u32) -> Self {
+        let mut r = Self::new(width, height);
+        r.is_3d = true;
+        r
+    }
+}
+
+/// W9.1：3D 加速后端抽象（W9.2 由 rutabaga/gfxstream 实现，测试用 mock）。
+pub trait Gpu3DBackend: Send {
+    /// 支持的 capset 列表：(capset_id, max_version, max_size)
+    fn capsets(&self) -> Vec<(u32, u32, u32)>;
+    /// capset 内容（GET_CAPSET 响应负载）。
+    fn capset_data(&mut self, capset_id: u32, version: u32) -> Option<Vec<u8>>;
+    /// 创建 3D 资源。
+    fn create_3d_resource(
+        &mut self,
+        res_id: u32,
+        format: u32,
+        width: u32,
+        height: u32,
+    ) -> AvmResult<()>;
+    /// 3D 传输（host 侧填充资源像素）。
+    fn transfer_to_host_3d(
+        &mut self,
+        res_id: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        offset: u32,
+    ) -> AvmResult<()>;
+    /// guest 命令流提交（gfxstream/virgl 命令字节流）。
+    fn submit_3d(&mut self, ctx_id: u32, cmd: &[u8]) -> AvmResult<()>;
 }
 
 /// virtio-gpu 2D 设备。
 pub struct VirtioGpu {
     /// 资源表（id → 资源）。
     resources: std::collections::BTreeMap<u32, GpuResource>,
+    /// 3D 上下文表（ctx_id → 关联资源集合）。
+    contexts: std::collections::BTreeMap<u32, std::collections::HashSet<u32>>,
+    /// 3D 加速后端（W9.2 接 rutabaga；None 时 3D 命令报 UNSPEC）。
+    backend_3d: Option<Box<dyn Gpu3DBackend>>,
     /// scanout 0 绑定的资源 id。
     scanout_resource: Option<u32>,
     /// scanout 0 帧缓冲（RGBA，DISPLAY_WIDTH×DISPLAY_HEIGHT）。
@@ -163,6 +231,8 @@ impl VirtioGpu {
     pub fn new() -> Self {
         Self {
             resources: std::collections::BTreeMap::new(),
+            contexts: std::collections::BTreeMap::new(),
+            backend_3d: None,
             scanout_resource: None,
             framebuffer: vec![0; DISPLAY_WIDTH as usize * DISPLAY_HEIGHT as usize * PIXEL_SIZE],
             ctrl_queue: None,
@@ -174,6 +244,16 @@ impl VirtioGpu {
     /// 挂载呈现后端（M4b）。
     pub fn set_sink(&mut self, sink: Box<dyn FrameSink>) {
         self.sink = Some(sink);
+    }
+
+    /// 挂载 3D 加速后端（W9.1/W9.2）。
+    pub fn set_backend_3d(&mut self, backend: Box<dyn Gpu3DBackend>) {
+        self.backend_3d = Some(backend);
+    }
+
+    /// 是否已挂载 3D 后端（设备特性协商用）。
+    pub fn has_3d(&self) -> bool {
+        self.backend_3d.is_some()
     }
 
     pub fn setup_ctrl_queue(&mut self, mem: &GuestMemoryMmap) -> AvmResult<()> {
@@ -425,6 +505,144 @@ impl VirtioGpu {
                 match self.flush(res_id, rect) {
                     Ok(()) => (VIRTIO_GPU_RESP_OK_NODATA, Vec::new()),
                     Err(_) => (VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID, Vec::new()),
+                }
+            }
+            VIRTIO_GPU_CMD_GET_CAPSET_INFO => {
+                // 负载：capset_index u32
+                if payload.len() < 4 {
+                    return (VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, Vec::new());
+                }
+                let idx = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                let Some(b) = self.backend_3d.as_mut() else {
+                    return (VIRTIO_GPU_RESP_ERR_UNSPEC, Vec::new());
+                };
+                match b.capsets().get(idx as usize) {
+                    Some(&(id, ver, size)) => {
+                        let mut extra = Vec::with_capacity(12);
+                        extra.extend_from_slice(&id.to_le_bytes());
+                        extra.extend_from_slice(&ver.to_le_bytes());
+                        extra.extend_from_slice(&size.to_le_bytes());
+                        (VIRTIO_GPU_RESP_OK_CAPSET_INFO, extra)
+                    }
+                    None => (VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, Vec::new()),
+                }
+            }
+            VIRTIO_GPU_CMD_GET_CAPSET => {
+                // 负载：capset_id u32 + capset_version u32
+                if payload.len() < 8 {
+                    return (VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, Vec::new());
+                }
+                let id = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                let ver = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+                let Some(b) = self.backend_3d.as_mut() else {
+                    return (VIRTIO_GPU_RESP_ERR_UNSPEC, Vec::new());
+                };
+                match b.capset_data(id, ver) {
+                    Some(data) => (VIRTIO_GPU_RESP_OK_CAPSET, data),
+                    None => (VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, Vec::new()),
+                }
+            }
+            VIRTIO_GPU_CMD_CTX_CREATE => {
+                // ctx_id 在 ctrl_hdr；负载：nlen u32 + context_init u32 + debug_name[64]
+                if hdr.ctx_id == 0 {
+                    return (VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, Vec::new());
+                }
+                if self.contexts.contains_key(&hdr.ctx_id) {
+                    return (VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID, Vec::new());
+                }
+                self.contexts
+                    .insert(hdr.ctx_id, std::collections::HashSet::new());
+                (VIRTIO_GPU_RESP_OK_NODATA, Vec::new())
+            }
+            VIRTIO_GPU_CMD_CTX_DESTROY => {
+                if hdr.ctx_id == 0 || !self.contexts.remove(&hdr.ctx_id).is_some() {
+                    return (VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID, Vec::new());
+                }
+                (VIRTIO_GPU_RESP_OK_NODATA, Vec::new())
+            }
+            VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE | VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE => {
+                // 负载：resource_id u32
+                if payload.len() < 4 {
+                    return (VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, Vec::new());
+                }
+                let res_id = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                let Some(ctx) = self.contexts.get_mut(&hdr.ctx_id) else {
+                    return (VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID, Vec::new());
+                };
+                if !self.resources.contains_key(&res_id) {
+                    return (VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID, Vec::new());
+                }
+                if hdr.cmd_type == VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE {
+                    ctx.insert(res_id);
+                } else if !ctx.remove(&res_id) {
+                    return (VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID, Vec::new());
+                }
+                (VIRTIO_GPU_RESP_OK_NODATA, Vec::new())
+            }
+            VIRTIO_GPU_CMD_RESOURCE_CREATE_3D => {
+                // 负载：resource_id/target/format/bind/width/height/depth/array_size/
+                //        last_level/nr_samples/flags（11×u32）
+                if payload.len() < 44 {
+                    return (VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, Vec::new());
+                }
+                let res_id = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                let format = u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
+                // uapi: resource_id(0) target(4) format(8) bind(12) width(16) height(20) ...
+                let width =
+                    u32::from_le_bytes([payload[16], payload[17], payload[18], payload[19]]);
+                let height =
+                    u32::from_le_bytes([payload[20], payload[21], payload[22], payload[23]]);
+                if res_id == 0 || self.resources.contains_key(&res_id) || width == 0 || height == 0
+                {
+                    return (VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, Vec::new());
+                }
+                let Some(b) = self.backend_3d.as_mut() else {
+                    return (VIRTIO_GPU_RESP_ERR_UNSPEC, Vec::new());
+                };
+                if b.create_3d_resource(res_id, format, width, height).is_err() {
+                    return (VIRTIO_GPU_RESP_ERR_UNSPEC, Vec::new());
+                }
+                self.resources
+                    .insert(res_id, GpuResource::new_3d(width, height));
+                (VIRTIO_GPU_RESP_OK_NODATA, Vec::new())
+            }
+            VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D => {
+                // 负载：box(16B) + offset u32 + resource_id u32
+                if payload.len() < 24 {
+                    return (VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, Vec::new());
+                }
+                let rect = GpuRect::from_bytes(&payload[..16]);
+                let offset =
+                    u32::from_le_bytes([payload[16], payload[17], payload[18], payload[19]]);
+                let res_id =
+                    u32::from_le_bytes([payload[20], payload[21], payload[22], payload[23]]);
+                let Some(b) = self.backend_3d.as_mut() else {
+                    return (VIRTIO_GPU_RESP_ERR_UNSPEC, Vec::new());
+                };
+                match b.transfer_to_host_3d(res_id, rect.x, rect.y, rect.width, rect.height, offset)
+                {
+                    Ok(()) => (VIRTIO_GPU_RESP_OK_NODATA, Vec::new()),
+                    Err(_) => (VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID, Vec::new()),
+                }
+            }
+            VIRTIO_GPU_CMD_SUBMIT_3D => {
+                // 负载：size u32 + padding u32 + 命令流（size 字节）
+                if payload.len() < 8 {
+                    return (VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, Vec::new());
+                }
+                let size = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                if payload.len() < 8 + size as usize {
+                    return (VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, Vec::new());
+                }
+                if hdr.ctx_id == 0 || !self.contexts.contains_key(&hdr.ctx_id) {
+                    return (VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID, Vec::new());
+                }
+                let Some(b) = self.backend_3d.as_mut() else {
+                    return (VIRTIO_GPU_RESP_ERR_UNSPEC, Vec::new());
+                };
+                match b.submit_3d(hdr.ctx_id, &payload[8..8 + size as usize]) {
+                    Ok(()) => (VIRTIO_GPU_RESP_OK_NODATA, Vec::new()),
+                    Err(_) => (VIRTIO_GPU_RESP_ERR_UNSPEC, Vec::new()),
                 }
             }
             _ => (VIRTIO_GPU_RESP_ERR_UNSPEC, Vec::new()),
@@ -899,5 +1117,381 @@ mod tests {
         let mut dev = VirtioGpu::new();
         let mem = make_mem();
         assert!(dev.process_ctrl_queue(mem.as_ref()).is_err());
+    }
+
+    // ---- W9.1：3D 扩展 ----
+
+    /// 记录调用轨迹的 mock 后端。
+    struct Mock3D {
+        created: std::sync::Arc<std::sync::Mutex<Vec<(u32, u32, u32, u32)>>>,
+        submitted: std::sync::Arc<std::sync::Mutex<Vec<(u32, Vec<u8>)>>>,
+    }
+
+    impl Mock3D {
+        fn new() -> Self {
+            Self {
+                created: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                submitted: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    impl Gpu3DBackend for Mock3D {
+        fn capsets(&self) -> Vec<(u32, u32, u32)> {
+            vec![(VIRTIO_GPU_CAPSET_GFXSTREAM, 1, 128)]
+        }
+        fn capset_data(&mut self, capset_id: u32, version: u32) -> Option<Vec<u8>> {
+            if capset_id == VIRTIO_GPU_CAPSET_GFXSTREAM && version == 1 {
+                Some(vec![0xABu8; 8])
+            } else {
+                None
+            }
+        }
+        fn create_3d_resource(
+            &mut self,
+            res_id: u32,
+            format: u32,
+            width: u32,
+            height: u32,
+        ) -> AvmResult<()> {
+            self.created
+                .lock()
+                .unwrap()
+                .push((res_id, format, width, height));
+            Ok(())
+        }
+        fn transfer_to_host_3d(
+            &mut self,
+            _res_id: u32,
+            _x: u32,
+            _y: u32,
+            _width: u32,
+            _height: u32,
+            _offset: u32,
+        ) -> AvmResult<()> {
+            Ok(())
+        }
+        fn submit_3d(&mut self, ctx_id: u32, cmd: &[u8]) -> AvmResult<()> {
+            self.submitted.lock().unwrap().push((ctx_id, cmd.to_vec()));
+            Ok(())
+        }
+    }
+
+    /// 带 ctx_id 的命令链构造。
+    fn command_ctx(
+        mem: &GuestMemoryMmap,
+        cmd: u32,
+        ctx_id: u32,
+        payload: &[u8],
+        payload_addr: u64,
+        resp_addr: u64,
+        resp_len: u32,
+    ) {
+        mem.write_slice(payload, GuestAddress(payload_addr))
+            .unwrap();
+        let mut hb = [0u8; 24];
+        hb[0..4].copy_from_slice(&cmd.to_le_bytes());
+        hb[16..20].copy_from_slice(&ctx_id.to_le_bytes());
+        mem.write_slice(&hb, GuestAddress(0x20000)).unwrap();
+        enqueue_chain(
+            mem,
+            &[
+                (0x20000, 24, false),
+                (payload_addr, payload.len() as u32, false),
+                (resp_addr, resp_len, true),
+            ],
+        );
+    }
+
+    #[test]
+    fn transfer_2d_uses_uapi_0x0105() {
+        // 0x0109 在真实 uapi 里是 GET_CAPSET；2D 传输必须走 0x0105
+        assert_eq!(VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D, 0x0105);
+    }
+
+    #[test]
+    fn capset_negotiation_with_backend() {
+        let mut dev = VirtioGpu::new();
+        let mem = make_mem();
+        dev.setup_ctrl_queue(mem.as_ref()).unwrap();
+        dev.set_backend_3d(Box::new(Mock3D::new()));
+
+        command_ctx(
+            mem.as_ref(),
+            VIRTIO_GPU_CMD_GET_CAPSET_INFO,
+            0,
+            &0u32.to_le_bytes(),
+            PAYLOAD,
+            RESP,
+            64,
+        );
+        dev.process_ctrl_queue(mem.as_ref()).unwrap();
+        assert_eq!(
+            read_resp(mem.as_ref(), RESP),
+            VIRTIO_GPU_RESP_OK_CAPSET_INFO
+        );
+        let mut b = [0u8; 12];
+        mem.read_slice(&mut b, GuestAddress(RESP + 24)).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(b[0..4].try_into().unwrap()),
+            VIRTIO_GPU_CAPSET_GFXSTREAM
+        );
+        assert_eq!(u32::from_le_bytes(b[4..8].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(b[8..12].try_into().unwrap()), 128);
+
+        let mut req = Vec::new();
+        req.extend_from_slice(&VIRTIO_GPU_CAPSET_GFXSTREAM.to_le_bytes());
+        req.extend_from_slice(&1u32.to_le_bytes());
+        command_ctx(
+            mem.as_ref(),
+            VIRTIO_GPU_CMD_GET_CAPSET,
+            0,
+            &req,
+            PAYLOAD,
+            RESP + 0x800,
+            64,
+        );
+        dev.process_ctrl_queue(mem.as_ref()).unwrap();
+        assert_eq!(
+            read_resp(mem.as_ref(), RESP + 0x800),
+            VIRTIO_GPU_RESP_OK_CAPSET
+        );
+        let mut d = [0u8; 8];
+        mem.read_slice(&mut d, GuestAddress(RESP + 0x800 + 24))
+            .unwrap();
+        assert!(d.iter().all(|&x| x == 0xAB));
+    }
+
+    #[test]
+    fn capset_requires_backend() {
+        let mut dev = VirtioGpu::new();
+        let mem = make_mem();
+        dev.setup_ctrl_queue(mem.as_ref()).unwrap();
+        command_ctx(
+            mem.as_ref(),
+            VIRTIO_GPU_CMD_GET_CAPSET_INFO,
+            0,
+            &0u32.to_le_bytes(),
+            PAYLOAD,
+            RESP,
+            32,
+        );
+        dev.process_ctrl_queue(mem.as_ref()).unwrap();
+        assert_eq!(read_resp(mem.as_ref(), RESP), VIRTIO_GPU_RESP_ERR_UNSPEC);
+    }
+
+    #[test]
+    fn ctx_lifecycle_validation() {
+        let mut dev = VirtioGpu::new();
+        let mem = make_mem();
+        dev.setup_ctrl_queue(mem.as_ref()).unwrap();
+
+        // 未创建 ctx 就 attach → INVALID_CONTEXT_ID
+        command_ctx(
+            mem.as_ref(),
+            VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE,
+            5,
+            &1u32.to_le_bytes(),
+            PAYLOAD,
+            RESP,
+            32,
+        );
+        dev.process_ctrl_queue(mem.as_ref()).unwrap();
+        assert_eq!(
+            read_resp(mem.as_ref(), RESP),
+            VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID
+        );
+
+        // attach 不存在的资源 → INVALID_RESOURCE_ID
+        command_ctx(
+            mem.as_ref(),
+            VIRTIO_GPU_CMD_CTX_CREATE,
+            5,
+            &[0u8; 8],
+            PAYLOAD,
+            RESP,
+            32,
+        );
+        dev.process_ctrl_queue(mem.as_ref()).unwrap();
+        assert_eq!(read_resp(mem.as_ref(), RESP), VIRTIO_GPU_RESP_OK_NODATA);
+        command_ctx(
+            mem.as_ref(),
+            VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE,
+            5,
+            &99u32.to_le_bytes(),
+            PAYLOAD,
+            RESP,
+            32,
+        );
+        dev.process_ctrl_queue(mem.as_ref()).unwrap();
+        assert_eq!(
+            read_resp(mem.as_ref(), RESP),
+            VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID
+        );
+
+        // 创建 2D 资源 → attach → detach → destroy 全链
+        let create = vec![
+            FORMAT_B8G8R8A8_UNORM.to_le_bytes(),
+            16u32.to_le_bytes(),
+            16u32.to_le_bytes(),
+            1u32.to_le_bytes(),
+        ]
+        .concat();
+        command_ctx(
+            mem.as_ref(),
+            VIRTIO_GPU_CMD_RESOURCE_CREATE_2D,
+            0,
+            &create,
+            PAYLOAD,
+            RESP,
+            32,
+        );
+        dev.process_ctrl_queue(mem.as_ref()).unwrap();
+        assert_eq!(read_resp(mem.as_ref(), RESP), VIRTIO_GPU_RESP_OK_NODATA);
+        let _ = create;
+        command_ctx(
+            mem.as_ref(),
+            VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE,
+            5,
+            &1u32.to_le_bytes(),
+            PAYLOAD,
+            RESP,
+            32,
+        );
+        dev.process_ctrl_queue(mem.as_ref()).unwrap();
+        assert_eq!(read_resp(mem.as_ref(), RESP), VIRTIO_GPU_RESP_OK_NODATA);
+        command_ctx(
+            mem.as_ref(),
+            VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE,
+            5,
+            &1u32.to_le_bytes(),
+            PAYLOAD,
+            RESP,
+            32,
+        );
+        dev.process_ctrl_queue(mem.as_ref()).unwrap();
+        assert_eq!(read_resp(mem.as_ref(), RESP), VIRTIO_GPU_RESP_OK_NODATA);
+        command_ctx(
+            mem.as_ref(),
+            VIRTIO_GPU_CMD_CTX_DESTROY,
+            5,
+            &[],
+            PAYLOAD,
+            RESP,
+            32,
+        );
+        dev.process_ctrl_queue(mem.as_ref()).unwrap();
+        assert_eq!(read_resp(mem.as_ref(), RESP), VIRTIO_GPU_RESP_OK_NODATA);
+        // destroy 后再 attach → INVALID_CONTEXT_ID
+        command_ctx(
+            mem.as_ref(),
+            VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE,
+            5,
+            &1u32.to_le_bytes(),
+            PAYLOAD,
+            RESP,
+            32,
+        );
+        dev.process_ctrl_queue(mem.as_ref()).unwrap();
+        assert_eq!(
+            read_resp(mem.as_ref(), RESP),
+            VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID
+        );
+    }
+
+    #[test]
+    fn create_3d_and_submit_forwarded_to_backend() {
+        let mock = Mock3D::new();
+        let created = mock.created.clone();
+        let submitted = mock.submitted.clone();
+        let mut dev = VirtioGpu::new();
+        let mem = make_mem();
+        dev.setup_ctrl_queue(mem.as_ref()).unwrap();
+        dev.set_backend_3d(Box::new(mock));
+
+        // CREATE_3D：resource_id=1, format, bind, w=64, h=32（11×u32）
+        let mut p = Vec::new();
+        for v in [1u32, 1, FORMAT_B8G8R8A8_UNORM, 0, 64, 32, 1, 1, 1, 1, 0] {
+            p.extend_from_slice(&v.to_le_bytes());
+        }
+        command_ctx(
+            mem.as_ref(),
+            VIRTIO_GPU_CMD_RESOURCE_CREATE_3D,
+            0,
+            &p,
+            PAYLOAD,
+            RESP,
+            32,
+        );
+        dev.process_ctrl_queue(mem.as_ref()).unwrap();
+        assert_eq!(read_resp(mem.as_ref(), RESP), VIRTIO_GPU_RESP_OK_NODATA);
+
+        // 未创建 ctx 提交 → INVALID_CONTEXT_ID
+        let mut sub = Vec::new();
+        sub.extend_from_slice(&4u32.to_le_bytes());
+        sub.extend_from_slice(&0u32.to_le_bytes());
+        sub.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        command_ctx(
+            mem.as_ref(),
+            VIRTIO_GPU_CMD_SUBMIT_3D,
+            7,
+            &sub,
+            PAYLOAD,
+            RESP + 0x400,
+            32,
+        );
+        dev.process_ctrl_queue(mem.as_ref()).unwrap();
+        assert_eq!(
+            read_resp(mem.as_ref(), RESP + 0x400),
+            VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID
+        );
+
+        // ctx 5 创建 + attach + 提交 → mock 收到命令流
+        command_ctx(
+            mem.as_ref(),
+            VIRTIO_GPU_CMD_CTX_CREATE,
+            5,
+            &[0u8; 8],
+            PAYLOAD,
+            RESP,
+            32,
+        );
+        dev.process_ctrl_queue(mem.as_ref()).unwrap();
+        command_ctx(
+            mem.as_ref(),
+            VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE,
+            5,
+            &1u32.to_le_bytes(),
+            PAYLOAD,
+            RESP,
+            32,
+        );
+        dev.process_ctrl_queue(mem.as_ref()).unwrap();
+        command_ctx(
+            mem.as_ref(),
+            VIRTIO_GPU_CMD_SUBMIT_3D,
+            5,
+            &sub,
+            PAYLOAD,
+            RESP + 0x400,
+            32,
+        );
+        dev.process_ctrl_queue(mem.as_ref()).unwrap();
+        assert_eq!(
+            read_resp(mem.as_ref(), RESP + 0x400),
+            VIRTIO_GPU_RESP_OK_NODATA
+        );
+
+        // 校验 mock 轨迹
+        assert_eq!(created.lock().unwrap().len(), 1);
+        assert_eq!(
+            created.lock().unwrap()[0],
+            (1, FORMAT_B8G8R8A8_UNORM, 64, 32)
+        );
+        assert_eq!(submitted.lock().unwrap().len(), 1);
+        assert_eq!(
+            submitted.lock().unwrap()[0],
+            (5, vec![0xDE, 0xAD, 0xBE, 0xEF])
+        );
     }
 }
