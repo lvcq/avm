@@ -15,6 +15,7 @@ avm-client = { workspace = true }
 resolver = "2"
 members = [
     "crates/core",
+    "crates/gfx",
     "crates/hypervisor",
     "crates/vmm",
     "crates/devices",

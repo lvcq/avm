@@ -1,0 +1,15 @@
+[package]
+name = "avm-gfx"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+avm-core = { path = "../core" }
+# W9.2 主路径：rutabaga/gfxstream。非默认 feature——Windows CI 无 gfxstream_backend 系统库
+rutabaga_gfx = { version = "0.1.90", default-features = false, optional = true }
+
+[features]
+default = []
+# 需要：PKG_CONFIG_PATH 含 gfxstream_backend.pc（编译期），.so 在 LD_LIBRARY_PATH（运行期）
+# 版本匹配坑见 docs/W9.0-REPORT.md（Arch 0.1.2 + shim 兜底）
+gfxstream = ["dep:rutabaga_gfx"]
