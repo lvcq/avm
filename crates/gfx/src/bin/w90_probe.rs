@@ -14,9 +14,6 @@ fn main() {
     let builder =
         RutabagaBuilder::new(capset_mask, rutabaga_gfx::RutabagaFenceHandler::new(|_| {}))
             .set_default_component(RutabagaComponentType::Gfxstream)
-            .set_use_egl(true)
-            .set_use_gles(true)
-            .set_use_surfaceless(true)
             .set_display_width(800)
             .set_display_height(600);
 

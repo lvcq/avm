@@ -5,8 +5,9 @@ edition.workspace = true
 
 [dependencies]
 avm-core = { path = "../core" }
+avm-devices = { path = "../devices" }
 # W9.2 主路径：rutabaga/gfxstream。非默认 feature——Windows CI 无 gfxstream_backend 系统库
-rutabaga_gfx = { version = "0.1.90", default-features = false, optional = true }
+rutabaga_gfx = { version = "0.1.75", default-features = false, optional = true, features = ["gfxstream"] }
 
 [features]
 default = []

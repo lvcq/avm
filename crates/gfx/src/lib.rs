@@ -1,8 +1,14 @@
-//! W9.2 3D 后端 crate（W9.0 预研已完成，见 docs/W9.0-REPORT.md）。
+//! W9.2 3D 后端 crate（W9.0 预研见 docs/W9.0-REPORT.md）。
 
 pub use avm_core::{AvmError, AvmResult};
 
-/// W9.2：rutabaga 接入层。`gfxstream` feature 开启时暴露 rutabaga API。
+/// W9.2：rutabaga/gfxstream 接入层，`gfxstream` feature 开启时可用。
+#[cfg(feature = "gfxstream")]
+pub mod backend;
+#[cfg(feature = "gfxstream")]
+pub use backend::RutabagaBackend;
+
+/// W9.2：rutabaga API 转出口（需 gfxstream 系统库）。
 #[cfg(feature = "gfxstream")]
 pub mod prelude {
     pub use rutabaga_gfx::{Rutabaga, RutabagaBuilder};

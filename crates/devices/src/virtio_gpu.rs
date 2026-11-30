@@ -205,6 +205,26 @@ pub trait Gpu3DBackend: Send {
     ) -> AvmResult<()>;
     /// guest 命令流提交（gfxstream/virgl 命令字节流）。
     fn submit_3d(&mut self, ctx_id: u32, cmd: &[u8]) -> AvmResult<()>;
+    /// 创建渲染上下文（CTX_CREATE 转发；context_init 低 8 位为 capset id）。
+    fn ctx_create(&mut self, ctx_id: u32, context_init: u32) -> AvmResult<()> {
+        let _ = (ctx_id, context_init);
+        Ok(())
+    }
+    /// 销毁渲染上下文（CTX_DESTROY 转发）。
+    fn ctx_destroy(&mut self, ctx_id: u32) -> AvmResult<()> {
+        let _ = ctx_id;
+        Ok(())
+    }
+    /// 上下文挂接资源（CTX_ATTACH_RESOURCE 转发）。
+    fn ctx_attach(&mut self, ctx_id: u32, res_id: u32) -> AvmResult<()> {
+        let _ = (ctx_id, res_id);
+        Ok(())
+    }
+    /// 上下文解挂资源（CTX_DETACH_RESOURCE 转发）。
+    fn ctx_detach(&mut self, ctx_id: u32, res_id: u32) -> AvmResult<()> {
+        let _ = (ctx_id, res_id);
+        Ok(())
+    }
 }
 
 /// virtio-gpu 2D 设备。
@@ -550,6 +570,17 @@ impl VirtioGpu {
                 if self.contexts.contains_key(&hdr.ctx_id) {
                     return (VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID, Vec::new());
                 }
+                // 负载：nlen u32 + context_init u32 + debug_name[64]
+                let context_init = if payload.len() >= 8 {
+                    u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]])
+                } else {
+                    0
+                };
+                if let Some(b) = self.backend_3d.as_mut() {
+                    if b.ctx_create(hdr.ctx_id, context_init).is_err() {
+                        return (VIRTIO_GPU_RESP_ERR_UNSPEC, Vec::new());
+                    }
+                }
                 self.contexts
                     .insert(hdr.ctx_id, std::collections::HashSet::new());
                 (VIRTIO_GPU_RESP_OK_NODATA, Vec::new())
@@ -557,6 +588,11 @@ impl VirtioGpu {
             VIRTIO_GPU_CMD_CTX_DESTROY => {
                 if hdr.ctx_id == 0 || !self.contexts.remove(&hdr.ctx_id).is_some() {
                     return (VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID, Vec::new());
+                }
+                if let Some(b) = self.backend_3d.as_mut() {
+                    if b.ctx_destroy(hdr.ctx_id).is_err() {
+                        return (VIRTIO_GPU_RESP_ERR_UNSPEC, Vec::new());
+                    }
                 }
                 (VIRTIO_GPU_RESP_OK_NODATA, Vec::new())
             }
@@ -574,8 +610,20 @@ impl VirtioGpu {
                 }
                 if hdr.cmd_type == VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE {
                     ctx.insert(res_id);
-                } else if !ctx.remove(&res_id) {
-                    return (VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID, Vec::new());
+                    if let Some(b) = self.backend_3d.as_mut() {
+                        if b.ctx_attach(hdr.ctx_id, res_id).is_err() {
+                            return (VIRTIO_GPU_RESP_ERR_UNSPEC, Vec::new());
+                        }
+                    }
+                } else {
+                    if !ctx.remove(&res_id) {
+                        return (VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID, Vec::new());
+                    }
+                    if let Some(b) = self.backend_3d.as_mut() {
+                        if b.ctx_detach(hdr.ctx_id, res_id).is_err() {
+                            return (VIRTIO_GPU_RESP_ERR_UNSPEC, Vec::new());
+                        }
+                    }
                 }
                 (VIRTIO_GPU_RESP_OK_NODATA, Vec::new())
             }
