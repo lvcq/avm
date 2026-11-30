@@ -1,0 +1,25 @@
+   Compiling avm-core v0.1.0 (D:\a\avm\avm\crates\core)
+   Compiling vm-memory v0.18.0 (D:\a\avm\avm\third_party\vm-memory)
+   Compiling avm-api v0.1.0 (D:\a\avm\avm\crates\api)
+   Compiling avm-client v0.1.0 (D:\a\avm\avm\crates\client)
+   Compiling virtio-queue v0.18.0
+   Compiling avm-devices v0.1.0 (D:\a\avm\avm\crates\devices)
+   Compiling linux-loader v0.14.0
+   Compiling avm-daemon v0.1.0 (D:\a\avm\avm\crates\daemon)
+   Compiling avm-hypervisor v0.1.0 (D:\a\avm\avm\crates\hypervisor)
+   Compiling avm-vmm v0.1.0 (D:\a\avm\avm\crates\vmm)
+   Compiling avm-gfx v0.1.0 (D:\a\avm\avm\crates\gfx)
+   Compiling avm-pool v0.1.0 (D:\a\avm\avm\crates\pool)
+   Compiling avm-panel v0.1.0 (D:\a\avm\avm\panel)
+   Compiling avm-assist v0.1.0 (D:\a\avm\avm\crates\assist)
+   Compiling avm v0.1.0 (D:\a\avm\avm)
+warning: unused dependency `avm-devices`
+ --> crates\gfx\Cargo.toml:8:1
+  |
+8 | avm-devices = { path = "../devices" }
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `cargo::unused_dependencies` is set to `warn` by default
+help: consider removing the dependency on `avm-devices`
+warning: `avm-gfx` (manifest) generated 1 warning
+    Finished `release` profile [optimized] target(s) in 25.05s

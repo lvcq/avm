@@ -1,0 +1,107 @@
+   Compiling avm-core v0.1.0 (D:\a\avm\avm\crates\core)
+   Compiling vm-memory v0.18.0 (D:\a\avm\avm\third_party\vm-memory)
+   Compiling avm-api v0.1.0 (D:\a\avm\avm\crates\api)
+   Compiling virtio-queue v0.18.0
+   Compiling avm-client v0.1.0 (D:\a\avm\avm\crates\client)
+   Compiling avm-devices v0.1.0 (D:\a\avm\avm\crates\devices)
+   Compiling avm-hypervisor v0.1.0 (D:\a\avm\avm\crates\hypervisor)
+   Compiling linux-loader v0.14.0
+   Compiling avm-daemon v0.1.0 (D:\a\avm\avm\crates\daemon)
+   Compiling avm-vmm v0.1.0 (D:\a\avm\avm\crates\vmm)
+   Compiling avm-gfx v0.1.0 (D:\a\avm\avm\crates\gfx)
+   Compiling avm-panel v0.1.0 (D:\a\avm\avm\panel)
+   Compiling avm-pool v0.1.0 (D:\a\avm\avm\crates\pool)
+   Compiling avm-assist v0.1.0 (D:\a\avm\avm\crates\assist)
+   Compiling avm v0.1.0 (D:\a\avm\avm)
+warning: unused dependency `avm-devices`
+ --> crates\gfx\Cargo.toml:8:1
+  |
+8 | avm-devices = { path = "../devices" }
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `cargo::unused_dependencies` is set to `warn` by default
+help: consider removing the dependency on `avm-devices`
+warning: `avm-gfx` (manifest) generated 1 warning
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 11.02s
+     Running unittests src\main.rs (target\debug\build\avm/aa4e394bb89245bf\out\avm-aa4e394bb89245bf.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\debug\build\avm-api/26ffd6a673f3d749\out\avm_api-26ffd6a673f3d749.exe)
+
+running 5 tests
+test tests::health_ok ... ok
+test tests::duplicate_create_conflicts ... ok
+test tests::boot_requires_created_state ... ok
+test tests::create_list_get_delete_lifecycle ... ok
+test tests::invalid_create_rejected ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src\lib.rs (target\debug\build\avm-assist/231385f743ec6631\out\avm_assist-231385f743ec6631.exe)
+
+running 1 test
+test tests::channel_builds ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\debug\build\avm-client/6284564cc7b17985\out\avm_client-6284564cc7b17985.exe)
+
+running 1 test
+test tests::unreachable_daemon_maps_error ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.03s
+
+     Running unittests src\lib.rs (target\debug\build\avm-core/b2056c7668cbc79b\out\avm_core-b2056c7668cbc79b.exe)
+
+running 9 tests
+test log::tests::day_to_ymd_known_dates ... ok
+test log::tests::level_parse_and_order ... ok
+test log::tests::cleanup_removes_expired_only ... ok
+test log::tests::truncate_body_respects_limit_and_utf8 ... ok
+test tests::default_config_is_sane ... ok
+test tests::display_includes_variant_tag ... ok
+test log::tests::global_logger_e2e_filter_and_concurrency ... ok
+test log::tests::noop_before_init ... ok
+test log::tests::surge_writes_never_block_and_still_ordered ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.43s
+
+     Running unittests src\lib.rs (target\debug\build\avm-daemon/d79ca8e3d42d16a9\out\avm_daemon-d79ca8e3d42d16a9.exe)
+
+running 15 tests
+test apk::tests::abi_detection_invalid_apk_errors ... ok
+test apk::tests::abi_detection_arm_only_needs_houdini ... ok
+test apk::tests::abi_detection_x86_and_arm ... ok
+test adb::tests::shell_via_fake_adbd ... ok
+test adb::tests::push_apk_via_fake_adbd ... ok
+test apk_route_tests::apk_install_route_end_to_end ... FAILED
+test image::tests::download_resume_and_progress ... ok
+test image::tests::sha256_file_matches_vector ... ok
+test image::tests::sha256_known_vector ... ok
+test image::tests::iso_extract_three_files ... ok
+test image_route_tests::image_list_and_import_end_to_end ... ok
+test tests::serve_binds_and_health_ok ... ok
+test tests::run_daemon_serves_requests ... ok
+test bridge::tests::bridge_timeout_without_guest_response ... ok
+test bridge::tests::bridge_connect_echo_shutdown ... ok
+
+failures:
+
+---- apk_route_tests::apk_install_route_end_to_end stdout ----
+
+thread 'apk_route_tests::apk_install_route_end_to_end' (5056) panicked at crates\daemon\src\lib.rs:194:9:
+assertion `left == right` failed
+  left: 502
+ right: 200
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    apk_route_tests::apk_install_route_end_to_end
+
+test result: FAILED. 14 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.06s
+
+error: test failed, to rerun pass `-p avm-daemon --lib`
