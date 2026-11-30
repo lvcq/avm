@@ -63,7 +63,7 @@ impl VsockTcpBridge {
     }
 
     /// 处理一个已接受的 TCP 连接（公开以便测试直调）。
-    pub fn handle_connection(&self, mut stream: TcpStream, src_port: u32) -> AvmResult<()> {
+    pub fn handle_connection(&self, stream: TcpStream, src_port: u32) -> AvmResult<()> {
         handle_connection(
             stream
                 .try_clone()
