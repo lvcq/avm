@@ -6,6 +6,7 @@ use avm_api::VmStore;
 use avm_core::AvmResult;
 
 pub mod adb;
+pub mod apk;
 pub mod bridge;
 
 /// 启动 daemon HTTP 服务（阻塞当前线程；内部自建 tokio runtime）。
@@ -17,18 +18,95 @@ pub fn run_daemon(listen: SocketAddr) -> AvmResult<()> {
     rt.block_on(serve(listen))
 }
 
+/// APK 安装相关路由（挂进 daemon 路由）。
+///
+/// `POST /apk/install`：body = APK 原始字节。
+/// 返回 JSON：{abi, houdini, output}——abi 为检测出的 ABI 列表；
+/// houdini=true 表示纯 ARM 包，需镜像带 libhoudini；
+/// output 为 pm install 输出（Success/Failure…）。
+pub fn apk_routes() -> axum::Router {
+    axum::Router::new().route("/apk/install", axum::routing::post(install_apk_route))
+}
+
+async fn install_apk_route(body: axum::body::Bytes) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    let ok = |v: serde_json::Value| (StatusCode::OK, v.to_string()).into_response();
+    let err = |code: StatusCode, msg: String| (code, msg).into_response();
+
+    let abis = match apk::detect_abi(&body) {
+        Ok(a) => a,
+        Err(e) => return err(StatusCode::BAD_REQUEST, format!("APK 解析失败：{e}")),
+    };
+    let houdini = apk::needs_houdini(&abis);
+    let name = format!("avm-{}.apk", std::process::id());
+    let addr = apk::bridge_addr().to_string();
+    // 阻塞安装丢进 blocking 线程，避免卡 runtime
+    let bytes = body.to_vec();
+    let result = tokio::task::spawn_blocking(move || {
+        let mut client = adb::AdbClient::connect(&addr)?;
+        client.install_apk(&bytes, &name)
+    })
+    .await
+    .map_err(|e| format!("任务异常：{e}"))
+    .and_then(|r| r.map_err(|e| e.to_string()));
+    match result {
+        Ok(output) => ok(serde_json::json!({
+            "abi": abis,
+            "houdini": houdini,
+            "output": output,
+        })),
+        Err(msg) => err(
+            StatusCode::BAD_GATEWAY,
+            serde_json::json!({ "abi": abis, "houdini": houdini, "error": msg }).to_string(),
+        ),
+    }
+}
+
 /// 在当前 tokio runtime 中启动服务（测试/嵌入用）。
 pub async fn serve(listen: SocketAddr) -> AvmResult<()> {
     avm_core::log::init_from_env();
     avm_core::log::info(&format!("avmd 启动，监听 {listen}"));
     let store = VmStore::shared();
-    let app = avm_api::router(store);
+    let app = avm_api::router(store).merge(apk_routes());
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .map_err(|e| avm_core::AvmError::Ipc(format!("监听 {listen} 失败：{e}")))?;
     axum::serve(listener, app)
         .await
         .map_err(|e| avm_core::AvmError::Ipc(format!("HTTP 服务异常：{e}")))
+}
+
+#[cfg(test)]
+mod apk_route_tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn apk_install_route_end_to_end() {
+        // 起假 adbd（复用 adb.rs 测试里的实现，直接内联精简版）
+        let store = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let addr = adb::tests::spawn_fake_adbd_for_route(store.clone());
+        std::env::set_var("AVM_ADB_ADDR", &addr);
+
+        // 构造含 x86_64 lib 的最小 APK
+        let apk = apk::tests::fake_apk(&["lib/x86_64/libgame.so", "classes.dex"]);
+        let app = apk_routes();
+        use tower::ServiceExt;
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/apk/install")
+            .header("content-type", "application/vnd.android.package-archive")
+            .body(axum::body::Body::from(apk))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["houdini"], serde_json::json!(false));
+        assert_eq!(v["output"], serde_json::json!("Success"));
+    }
 }
 
 #[cfg(test)]

@@ -20,6 +20,17 @@ pub struct VmDto {
     pub state: String,
 }
 
+/// APK 安装结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApkInstallResult {
+    /// APK 包含的 ABI 列表。
+    pub abi: Vec<String>,
+    /// 纯 ARM 包（需要镜像带 libhoudini）。
+    pub houdini: bool,
+    /// pm install 输出。
+    pub output: String,
+}
+
 impl Client {
     pub fn new(base: &str) -> Self {
         Self {
@@ -42,6 +53,31 @@ impl Client {
             .into_json()
             .map_err(|e| AvmError::Ipc(format!("health 响应解析失败：{e}")))?;
         Ok(r["status"].as_str().unwrap_or_default().to_string())
+    }
+
+    /// POST /apk/install：上传 APK 原始字节，返回 {abi, houdini, output}。
+    pub fn install_apk(&self, apk: &[u8]) -> AvmResult<ApkInstallResult> {
+        let resp = self
+            .agent
+            .post(&format!("{}/apk/install", self.base))
+            .set("content-type", "application/vnd.android.package-archive")
+            .send_bytes(apk)
+            .map_err(Self::map_err)?;
+        let r: serde_json::Value = resp
+            .into_json()
+            .map_err(|e| AvmError::Ipc(format!("安装响应解析失败：{e}")))?;
+        Ok(ApkInstallResult {
+            abi: r["abi"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            houdini: r["houdini"].as_bool().unwrap_or(false),
+            output: r["output"].as_str().unwrap_or_default().to_string(),
+        })
     }
 
     /// GET /vms → 实例列表。

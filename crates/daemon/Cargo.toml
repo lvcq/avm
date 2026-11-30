@@ -10,6 +10,8 @@ tokio = { workspace = true }
 axum = { workspace = true }
 avm-core = { workspace = true }
 avm-devices = { path = "../devices" }
+serde_json = { workspace = true }
 
 [dev-dependencies]
+tower = { workspace = true, features = ["util"] }
 avm-client = { workspace = true }

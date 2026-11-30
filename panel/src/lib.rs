@@ -176,6 +176,17 @@ impl Panel {
         Ok(())
     }
 
+    /// 安装 APK（M5d：读文件 → daemon /apk/install → ABI 检测 + pm install）。
+    /// houdini=true 表示纯 ARM 包，需镜像带 libhoudini 翻译。
+    pub fn install_apk(
+        &mut self,
+        path: &std::path::Path,
+    ) -> AvmResult<avm_client::ApkInstallResult> {
+        let bytes = std::fs::read(path)
+            .map_err(|e| avm_core::AvmError::Ipc(format!("读 APK 失败：{e}")))?;
+        self.client.install_apk(&bytes)
+    }
+
     /// 处理托盘动作（NSH 事件回调的数据路径）。
     pub fn on_tray_action(&mut self, action: TrayAction) -> AvmResult<String> {
         match action {
@@ -254,5 +265,12 @@ mod tests {
         let mut p = Panel::new("http://127.0.0.1:1");
         assert_eq!(p.on_tray_action(TrayAction::ShowWindow).unwrap(), "window");
         assert_eq!(p.on_tray_action(TrayAction::Quit).unwrap(), "quit");
+    }
+
+    #[test]
+    fn install_apk_missing_file_errors() {
+        let mut p = Panel::new("http://127.0.0.1:1");
+        let r = p.install_apk(std::path::Path::new("/tmp/avm-nonexistent.apk"));
+        assert!(r.is_err(), "不存在的 APK 文件应报错");
     }
 }

@@ -297,13 +297,19 @@ fn write_frame(stream: &mut TcpStream, f: &AdbFrame) -> AvmResult<()> {
 use std::time::Duration;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Read;
     use std::net::TcpListener;
 
     /// 假 adbd：CNXN 握手 + shell 服务回显 + sync 接收。
-    fn spawn_fake_adbd(store: std::sync::Arc<std::sync::Mutex<Vec<u8>>>) -> String {
+    pub(crate) fn spawn_fake_adbd_for_route(
+        store: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    ) -> String {
+        spawn_fake_adbd(store)
+    }
+
+    pub(crate) fn spawn_fake_adbd(store: std::sync::Arc<std::sync::Mutex<Vec<u8>>>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
@@ -338,15 +344,32 @@ mod tests {
                             break;
                         }
                         total.extend_from_slice(&buf[..n]);
-                        // DONE 出现即回 OKAY
+                        // DONE 出现即回 OKAY，随后吃掉 QUIT 继续下一个服务
                         if total.windows(4).any(|w| w == SYNC_DONE.to_le_bytes()) {
+                            *store.lock().unwrap() = total.clone();
                             let mut ok = SYNC_OKAY.to_le_bytes().to_vec();
                             ok.extend_from_slice(&0u32.to_le_bytes());
                             s.write_all(&ok).unwrap();
+                            let mut quit = vec![0u8; 8];
+                            s.read_exact(&mut quit).ok();
                             break;
                         }
                     }
-                    *store.lock().unwrap() = total;
+                }
+                // 继续等下一个 OPEN（同一连接多个流，真实 adbd 行为）
+                s.read(&mut [0u8; 0]).ok();
+                let next = AdbFrame::read_from(&mut s).ok();
+                match next {
+                    Some(f) if f.cmd == A_OPEN => {
+                        write_frame(&mut s, &AdbFrame::new(A_OKAY, 8, f.arg0, Vec::new())).unwrap();
+                        let out = b"Success";
+                        write_frame(&mut s, &AdbFrame::new(A_WRTE, 8, f.arg0, out.to_vec()))
+                            .unwrap();
+                        write_frame(&mut s, &AdbFrame::new(A_OKAY, f.arg0, 8, Vec::new())).unwrap();
+                        write_frame(&mut s, &AdbFrame::new(A_CLSE, 8, f.arg0, Vec::new())).unwrap();
+                        return;
+                    }
+                    _ => return,
                 }
             }
         });
