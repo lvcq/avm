@@ -96,3 +96,4 @@ pub mod bmp;
 pub mod display;
 pub mod virtio_gpu;
 pub mod virtio_net;
+pub mod virtio_vsock;

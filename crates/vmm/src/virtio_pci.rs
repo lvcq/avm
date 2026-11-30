@@ -10,6 +10,7 @@ use avm_core::{AvmError, AvmResult};
 use avm_devices::virtio_blk::VirtioBlk;
 use avm_devices::virtio_gpu::VirtioGpu;
 use avm_devices::virtio_net::{NetBackend, VirtioNet};
+use avm_devices::virtio_vsock::{VirtioVsock, VsockBackend};
 
 /// virtio-blk PCI 适配器。
 pub struct VirtioBlkPci {
@@ -219,6 +220,73 @@ pub fn build_default_bus(capacity_mib: u64) -> AvmResult<(PciBus, usize)> {
     let mut bus = PciBus::new();
     let slot = bus.attach(Box::new(VirtioBlkPci::new(capacity_mib)))?;
     Ok((bus, slot))
+}
+
+/// virtio-vsock PCI 适配器（0x1AF4:0x1013，M5a adb 通道底座）。
+/// BAR0：0x100..0x108 device config（guest_cid u64 LE）；0x108..0x200 notify 区。
+pub struct VirtioVsockPci {
+    vsock: VirtioVsock,
+}
+
+impl VirtioVsockPci {
+    pub fn new(backend: Box<dyn VsockBackend>, guest_cid: u64) -> AvmResult<Self> {
+        Ok(Self {
+            vsock: VirtioVsock::new(guest_cid, backend)?,
+        })
+    }
+
+    pub fn vsock(&self) -> &VirtioVsock {
+        &self.vsock
+    }
+
+    pub fn vsock_mut(&mut self) -> &mut VirtioVsock {
+        &mut self.vsock
+    }
+}
+
+impl PciDevice for VirtioVsockPci {
+    fn vendor_id(&self) -> u16 {
+        0x1AF4
+    }
+
+    fn device_id(&self) -> u16 {
+        0x1013 // legacy：VIRTIO_ID_VSOCK=19
+    }
+
+    fn class_code(&self) -> u8 {
+        0x00 // 未分类（vsock 无专用类别）
+    }
+
+    fn bar0_size(&self) -> u32 {
+        4096
+    }
+
+    fn bar0_read(&self, offset: u64, size: u8) -> AvmResult<u32> {
+        if !(0x100..0x108).contains(&offset) {
+            return Err(AvmError::Device(format!(
+                "BAR0 读越界/未实现：offset=0x{offset:03x}"
+            )));
+        }
+        if size != 1 {
+            return Err(AvmError::Device("device config 仅支持 1 字节读".into()));
+        }
+        let cid = self.vsock.config_guest_cid();
+        Ok(cid[(offset - 0x100) as usize] as u32)
+    }
+
+    fn bar0_write(&mut self, offset: u64, size: u8, _value: u32) -> AvmResult<()> {
+        if !(0x108..0x200).contains(&offset) {
+            return Err(AvmError::Device(format!(
+                "BAR0 写越界/未实现：offset=0x{offset:03x}"
+            )));
+        }
+        let _ = size;
+        Ok(()) // notify：M5b 在此触发 process_rx/process_tx/process_event
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
 }
 
 #[cfg(test)]

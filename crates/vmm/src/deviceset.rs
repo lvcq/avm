@@ -1,11 +1,12 @@
 //! 设备编排（M5）：把 virtio-blk/net/gpu 挂上 PCI 总线，组成 Android 引导所需的设备集。
 
 use crate::bus::PciBus;
-use crate::virtio_pci::{VirtioBlkPci, VirtioGpuPci, VirtioNetPci};
+use crate::virtio_pci::{VirtioBlkPci, VirtioGpuPci, VirtioNetPci, VirtioVsockPci};
 use avm_core::{AvmError, AvmResult};
 use avm_devices::virtio_blk::VirtioBlk;
 use avm_devices::virtio_gpu::VirtioGpu;
 use avm_devices::virtio_net::NetBackend;
+use avm_devices::virtio_vsock::LoopbackVsock;
 
 /// Android 默认磁盘容量（MiB）——Android x86 rootfs 最小可用规模。
 pub const ANDROID_DISK_MIB: u64 = 2048;
@@ -22,6 +23,8 @@ pub struct DeviceSet {
     pub net_slot: usize,
     /// virtio-gpu 槽位。
     pub gpu_slot: usize,
+    /// virtio-vsock 槽位（M5a adb 通道）。
+    pub vsock_slot: usize,
 }
 
 impl DeviceSet {
@@ -35,11 +38,16 @@ impl DeviceSet {
         let blk_slot = bus.attach(Box::new(VirtioBlkPci::new(disk_mib)))?;
         let net_slot = bus.attach(Box::new(VirtioNetPci::new(net, mac)))?;
         let gpu_slot = bus.attach(Box::new(VirtioGpuPci::new()))?;
+        let vsock_slot = bus.attach(Box::new(VirtioVsockPci::new(
+            Box::new(LoopbackVsock::new()),
+            3,
+        )?))?;
         Ok(DeviceSet {
             bus,
             blk_slot,
             net_slot,
             gpu_slot,
+            vsock_slot,
         })
     }
 
@@ -84,10 +92,10 @@ mod tests {
     use avm_devices::virtio_net::LoopbackBackend;
 
     #[test]
-    fn android_default_attaches_three_devices() {
+    fn android_default_attaches_four_devices() {
         let ds = DeviceSet::android_default(Box::new(LoopbackBackend::new())).unwrap();
-        assert_eq!(ds.bus.devices().len(), 3);
-        // 三个槽位的 PCI ID
+        assert_eq!(ds.bus.devices().len(), 4);
+        // 四个槽位的 PCI ID
         assert_eq!(
             ds.bus.config_read(ds.blk_slot, cfg::DEVICE_ID, 2).unwrap(),
             0x1001
@@ -99,6 +107,12 @@ mod tests {
         assert_eq!(
             ds.bus.config_read(ds.gpu_slot, cfg::DEVICE_ID, 2).unwrap(),
             0x1010
+        );
+        assert_eq!(
+            ds.bus
+                .config_read(ds.vsock_slot, cfg::DEVICE_ID, 2)
+                .unwrap(),
+            0x1013
         );
     }
 
@@ -125,6 +139,7 @@ mod tests {
             blk_slot: ds.gpu_slot,
             net_slot: ds.net_slot,
             gpu_slot: ds.blk_slot,
+            vsock_slot: ds.vsock_slot,
         };
         assert!(swapped.blk().is_err());
         assert!(swapped.gpu().is_err());
