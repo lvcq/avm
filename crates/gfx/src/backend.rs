@@ -6,8 +6,9 @@ use crate::prelude::*;
 use avm_core::{AvmError, AvmResult};
 use avm_devices::virtio_gpu::Gpu3DBackend;
 use rutabaga_gfx::{
-    ResourceCreate3D, Rutabaga, RutabagaBuilder, RutabagaComponentType, RutabagaFenceHandler,
-    Transfer3D, RUTABAGA_CAPSET_GFXSTREAM_VULKAN,
+    ResourceCreate3D, ResourceCreateBlob, Rutabaga, RutabagaBuilder, RutabagaComponentType,
+    RutabagaFenceHandler, Transfer3D, RUTABAGA_BLOB_FLAG_USE_MAPPABLE, RUTABAGA_BLOB_MEM_HOST3D,
+    RUTABAGA_CAPSET_GFXSTREAM_VULKAN,
 };
 use std::sync::Mutex;
 
@@ -171,15 +172,71 @@ impl Gpu3DBackend for RutabagaBackend {
             .context_detach_resource(ctx_id, res_id)
             .map_err(|e| AvmError::Device(format!("ctx_detach({ctx_id},{res_id}) 失败: {e}")))
     }
+
+    fn create_blob(
+        &mut self,
+        res_id: u32,
+        size: u64,
+        blob_mem: u32,
+        blob_flags: u32,
+    ) -> AvmResult<()> {
+        self.rt
+            .lock()
+            .map_err(|_| poison())?
+            .resource_create_blob(
+                0,
+                res_id,
+                ResourceCreateBlob {
+                    blob_mem,
+                    blob_flags,
+                    blob_id: u64::from(res_id),
+                    size,
+                },
+                None,
+                None,
+            )
+            .map_err(|e| AvmError::Device(format!("resource_create_blob({res_id}) 失败: {e}")))
+    }
+
+    fn read_resource(&mut self, res_id: u32, offset: u32, len: u32) -> AvmResult<Vec<u8>> {
+        let mut buf = vec![0u8; len as usize];
+        // blob/线性资源读回：box 全 0，仅 offset 生效（gfxstream/crosvm 同约定）
+        let t = Transfer3D {
+            x: 0,
+            y: 0,
+            z: 0,
+            w: 0,
+            h: 0,
+            d: 0,
+            level: 0,
+            stride: 0,
+            layer_stride: 0,
+            offset: u64::from(offset),
+        };
+        self.rt
+            .lock()
+            .map_err(|_| poison())?
+            .transfer_read(0, res_id, t, Some(std::io::IoSliceMut::new(&mut buf)))
+            .map_err(|e| AvmError::Device(format!("transfer_read({res_id}) 失败: {e}")))?;
+        Ok(buf)
+    }
+
+    fn map_info(&mut self, res_id: u32) -> AvmResult<u32> {
+        self.rt
+            .lock()
+            .map_err(|_| poison())?
+            .map_info(res_id)
+            .map_err(|e| AvmError::Device(format!("map_info({res_id}) 失败: {e}")))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// 真实 gfxstream 运行时：capset 查询（沙箱无 GPU 也能跑，走 llvmpipe）。
+    /// 真实 gfxstream 运行时（单实例串行：gfxstream 0.1.2 多实例/并行会段错误）。
     #[test]
-    fn gfxstream_backend_capsets() {
+    fn gfxstream_backend_lifecycle() {
         let mut b = RutabagaBackend::new(800, 600).unwrap();
         let caps = b.capsets();
         assert!(!caps.is_empty(), "至少要有一个 capset");
@@ -191,5 +248,18 @@ mod tests {
         let &(id, ver, size) = caps.first().unwrap();
         let data = b.capset_data(id, ver).unwrap();
         assert_eq!(data.len(), size as usize);
+
+        // W9.3：host blob 创建 + map_info 查询。
+        // 注：blob 的 transfer_read 读回在此 gfxstream 预构建版（0.1.2）会段错误——
+        // 版本错配实锤，读回逻辑由设备层 Mock 测试覆盖；生产需版本匹配的 gfxstream 构建。
+        b.create_blob(
+            1,
+            256,
+            RUTABAGA_BLOB_MEM_HOST3D,
+            RUTABAGA_BLOB_FLAG_USE_MAPPABLE,
+        )
+        .unwrap();
+        // 未 map 的 blob 无 map_info：应返回错误而非崩溃/成功
+        assert!(b.map_info(1).is_err());
     }
 }

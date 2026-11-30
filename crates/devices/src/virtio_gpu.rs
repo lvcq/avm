@@ -74,6 +74,8 @@ pub const VIRTIO_GPU_RESP_OK_NODATA: u32 = 0x1100;
 pub const VIRTIO_GPU_RESP_OK_DISPLAY_INFO: u32 = 0x1101;
 pub const VIRTIO_GPU_RESP_OK_CAPSET_INFO: u32 = 0x1102;
 pub const VIRTIO_GPU_RESP_OK_CAPSET: u32 = 0x1103;
+/// MAP_BLOB 响应（uapi：VIRTIO_GPU_RESP_OK_MAP_INFO）。
+pub const VIRTIO_GPU_RESP_OK_MAP_INFO: u32 = 0x1104;
 pub const VIRTIO_GPU_RESP_ERR_UNSPEC: u32 = 0x1200;
 pub const VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID: u32 = 0x1203;
 pub const VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID: u32 = 0x1204;
@@ -224,6 +226,28 @@ pub trait Gpu3DBackend: Send {
     fn ctx_detach(&mut self, ctx_id: u32, res_id: u32) -> AvmResult<()> {
         let _ = (ctx_id, res_id);
         Ok(())
+    }
+    /// W9.3：创建 blob 资源（RESOURCE_CREATE_BLOB 转发）。
+    /// blob_mem：1=guest 2=host3d 3=host3d_guest；blob_flags：bit0=mappable bit1=shareable。
+    fn create_blob(
+        &mut self,
+        res_id: u32,
+        size: u64,
+        blob_mem: u32,
+        blob_flags: u32,
+    ) -> AvmResult<()> {
+        let _ = (res_id, size, blob_mem, blob_flags);
+        Ok(())
+    }
+    /// W9.3：资源像素/数据读回（TRANSFER_FROM_HOST_3D → host→guest 拷贝的数据源）。
+    fn read_resource(&mut self, res_id: u32, offset: u32, len: u32) -> AvmResult<Vec<u8>> {
+        let _ = (res_id, offset, len);
+        Ok(Vec::new())
+    }
+    /// W9.3：blob 映射属性（MAP_BLOB 响应的 map_info 位段）。
+    fn map_info(&mut self, res_id: u32) -> AvmResult<u32> {
+        let _ = res_id;
+        Ok(0)
     }
 }
 
@@ -692,6 +716,113 @@ impl VirtioGpu {
                     Ok(()) => (VIRTIO_GPU_RESP_OK_NODATA, Vec::new()),
                     Err(_) => (VIRTIO_GPU_RESP_ERR_UNSPEC, Vec::new()),
                 }
+            }
+            VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB => {
+                // 负载：resource_id u32 + blob_mem u32 + blob_flags u32 + size u64 + blob_id u64
+                if payload.len() < 28 {
+                    return (VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, Vec::new());
+                }
+                let res_id = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                let blob_mem = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+                let blob_flags =
+                    u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
+                let size = u64::from_le_bytes([
+                    payload[12],
+                    payload[13],
+                    payload[14],
+                    payload[15],
+                    payload[16],
+                    payload[17],
+                    payload[18],
+                    payload[19],
+                ]);
+                if res_id == 0 || self.resources.contains_key(&res_id) || size == 0 {
+                    return (VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, Vec::new());
+                }
+                // blob_mem：1=guest 2=host3d 3=host3d_guest（uapi virgl_blobs_for_testing 之外的合法值）
+                if !(1..=3).contains(&blob_mem) {
+                    return (VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, Vec::new());
+                }
+                let Some(b) = self.backend_3d.as_mut() else {
+                    return (VIRTIO_GPU_RESP_ERR_UNSPEC, Vec::new());
+                };
+                if b.create_blob(res_id, size, blob_mem, blob_flags).is_err() {
+                    return (VIRTIO_GPU_RESP_ERR_UNSPEC, Vec::new());
+                }
+                self.resources.insert(res_id, GpuResource::new_3d(0, 0));
+                (VIRTIO_GPU_RESP_OK_NODATA, Vec::new())
+            }
+            VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB | VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB => {
+                // 负载：resource_id u32；MAP_BLOB 响应负载：map_info u32 + pad u32
+                if payload.len() < 4 {
+                    return (VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, Vec::new());
+                }
+                let res_id = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                let Some(resource) = self.resources.get_mut(&res_id) else {
+                    return (VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID, Vec::new());
+                };
+                if !resource.is_3d {
+                    return (VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, Vec::new());
+                }
+                if hdr.cmd_type == VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB {
+                    let Some(b) = self.backend_3d.as_mut() else {
+                        return (VIRTIO_GPU_RESP_ERR_UNSPEC, Vec::new());
+                    };
+                    match b.map_info(res_id) {
+                        Ok(info) => {
+                            let mut out = info.to_le_bytes().to_vec();
+                            out.extend_from_slice(&[0u8; 4]);
+                            (VIRTIO_GPU_RESP_OK_MAP_INFO, out)
+                        }
+                        Err(_) => (VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID, Vec::new()),
+                    }
+                } else {
+                    (VIRTIO_GPU_RESP_OK_NODATA, Vec::new())
+                }
+            }
+            VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D => {
+                // 负载：rect(16) + offset u32 + resource_id u32；host → guest backing 数据回填
+                if payload.len() < 24 {
+                    return (VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, Vec::new());
+                }
+                let rect = GpuRect::from_bytes(&payload[..16]);
+                let offset =
+                    u32::from_le_bytes([payload[16], payload[17], payload[18], payload[19]]);
+                let res_id =
+                    u32::from_le_bytes([payload[20], payload[21], payload[22], payload[23]]);
+                let len = u64::from(rect.width) * u64::from(rect.height) * 4;
+                let Some(resource) = self.resources.get_mut(&res_id) else {
+                    return (VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID, Vec::new());
+                };
+                let Some(backing) = resource.backing.as_ref() else {
+                    return (VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID, Vec::new());
+                };
+                let Some(b) = self.backend_3d.as_mut() else {
+                    return (VIRTIO_GPU_RESP_ERR_UNSPEC, Vec::new());
+                };
+                let Ok(data) = b.read_resource(res_id, offset, len.min(u64::from(u32::MAX)) as u32)
+                else {
+                    return (VIRTIO_GPU_RESP_ERR_UNSPEC, Vec::new());
+                };
+                // 线性写入 backing 段（与 2D 传输同布局约定）
+                let mut done = 0usize;
+                for &(addr, seg_len) in backing {
+                    let n = (data.len() - done).min(seg_len as usize);
+                    if n == 0 {
+                        break;
+                    }
+                    if mem
+                        .write(&data[done..done + n], GuestAddress(addr))
+                        .is_err()
+                    {
+                        return (VIRTIO_GPU_RESP_ERR_UNSPEC, Vec::new());
+                    }
+                    done += n;
+                }
+                if done < data.len() {
+                    return (VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, Vec::new());
+                }
+                (VIRTIO_GPU_RESP_OK_NODATA, Vec::new())
             }
             _ => (VIRTIO_GPU_RESP_ERR_UNSPEC, Vec::new()),
         }
@@ -1173,6 +1304,8 @@ mod tests {
     struct Mock3D {
         created: std::sync::Arc<std::sync::Mutex<Vec<(u32, u32, u32, u32)>>>,
         submitted: std::sync::Arc<std::sync::Mutex<Vec<(u32, Vec<u8>)>>>,
+        blobs: std::sync::Arc<std::sync::Mutex<Vec<(u32, u64, u32, u32)>>>,
+        reads: std::sync::Arc<std::sync::Mutex<Vec<(u32, u32, u32)>>>,
     }
 
     impl Mock3D {
@@ -1180,6 +1313,8 @@ mod tests {
             Self {
                 created: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 submitted: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                blobs: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                reads: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             }
         }
     }
@@ -1222,6 +1357,27 @@ mod tests {
         fn submit_3d(&mut self, ctx_id: u32, cmd: &[u8]) -> AvmResult<()> {
             self.submitted.lock().unwrap().push((ctx_id, cmd.to_vec()));
             Ok(())
+        }
+        fn create_blob(
+            &mut self,
+            res_id: u32,
+            size: u64,
+            blob_mem: u32,
+            blob_flags: u32,
+        ) -> AvmResult<()> {
+            self.blobs
+                .lock()
+                .unwrap()
+                .push((res_id, size, blob_mem, blob_flags));
+            Ok(())
+        }
+        fn read_resource(&mut self, res_id: u32, offset: u32, len: u32) -> AvmResult<Vec<u8>> {
+            // 可识别的回读模式：offset 作为填充字节，验证设备层回填路径
+            self.reads.lock().unwrap().push((res_id, offset, len));
+            Ok(vec![offset as u8; len as usize])
+        }
+        fn map_info(&mut self, res_id: u32) -> AvmResult<u32> {
+            Ok(u32::from(res_id) | 0x1)
         }
     }
 
@@ -1445,6 +1601,114 @@ mod tests {
             read_resp(mem.as_ref(), RESP),
             VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID
         );
+    }
+
+    #[test]
+    fn blob_lifecycle_and_readback() {
+        let mock = Mock3D::new();
+        let blobs = mock.blobs.clone();
+        let reads = mock.reads.clone();
+        let mut dev = VirtioGpu::new();
+        let mem = make_mem();
+        dev.setup_ctrl_queue(mem.as_ref()).unwrap();
+        dev.set_backend_3d(Box::new(mock));
+
+        // 1. CREATE_BLOB：res=6, blob_mem=host3d(2), flags=mappable(1), size=64
+        let mut p = Vec::new();
+        p.extend_from_slice(&6u32.to_le_bytes());
+        p.extend_from_slice(&2u32.to_le_bytes());
+        p.extend_from_slice(&1u32.to_le_bytes());
+        p.extend_from_slice(&64u64.to_le_bytes());
+        p.extend_from_slice(&0u64.to_le_bytes());
+        command_ctx(
+            mem.as_ref(),
+            VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB,
+            0,
+            &p,
+            PAYLOAD,
+            RESP,
+            32,
+        );
+        dev.process_ctrl_queue(mem.as_ref()).unwrap();
+        assert_eq!(read_resp(mem.as_ref(), RESP), VIRTIO_GPU_RESP_OK_NODATA);
+        assert_eq!(
+            blobs.lock().unwrap().as_slice(),
+            &[(6u32, 64u64, 2u32, 1u32)]
+        );
+
+        // 2. MAP_BLOB → OK_MAP_INFO，map_info = 6|1 = 7
+        command_ctx(
+            mem.as_ref(),
+            VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB,
+            0,
+            &6u32.to_le_bytes(),
+            PAYLOAD,
+            RESP + 0x400,
+            32,
+        );
+        dev.process_ctrl_queue(mem.as_ref()).unwrap();
+        assert_eq!(
+            read_resp(mem.as_ref(), RESP + 0x400),
+            VIRTIO_GPU_RESP_OK_MAP_INFO
+        );
+        let mut mi = [0u8; 4];
+        mem.read_slice(&mut mi, GuestAddress(RESP + 0x400 + 24))
+            .unwrap();
+        assert_eq!(u32::from_le_bytes(mi), 7);
+
+        // 3. UNMAP_BLOB → OK_NODATA
+        command_ctx(
+            mem.as_ref(),
+            VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB,
+            0,
+            &6u32.to_le_bytes(),
+            PAYLOAD,
+            RESP,
+            32,
+        );
+        dev.process_ctrl_queue(mem.as_ref()).unwrap();
+        assert_eq!(read_resp(mem.as_ref(), RESP), VIRTIO_GPU_RESP_OK_NODATA);
+
+        // 4. ATTACH_BACKING（16B 头 + 一个 entry：addr=0x30000 len=64）
+        let mut ab = vec![6u32.to_le_bytes().as_slice(), &[0u8; 12]].concat();
+        ab.extend_from_slice(&0x30000u64.to_le_bytes());
+        ab.extend_from_slice(&64u32.to_le_bytes());
+        ab.extend_from_slice(&0u32.to_le_bytes());
+        command_ctx(
+            mem.as_ref(),
+            VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING,
+            0,
+            &ab,
+            PAYLOAD,
+            RESP,
+            32,
+        );
+        dev.process_ctrl_queue(mem.as_ref()).unwrap();
+        assert_eq!(read_resp(mem.as_ref(), RESP), VIRTIO_GPU_RESP_OK_NODATA);
+
+        // 5. TRANSFER_FROM_HOST_3D：rect 16×1（64 字节）offset=0xAB → backing 全填 0xAB
+        let mut tf = Vec::new();
+        tf.extend_from_slice(&0u32.to_le_bytes());
+        tf.extend_from_slice(&0u32.to_le_bytes());
+        tf.extend_from_slice(&16u32.to_le_bytes());
+        tf.extend_from_slice(&1u32.to_le_bytes());
+        tf.extend_from_slice(&0xABu32.to_le_bytes());
+        tf.extend_from_slice(&6u32.to_le_bytes());
+        command_ctx(
+            mem.as_ref(),
+            VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D,
+            0,
+            &tf,
+            PAYLOAD,
+            RESP,
+            32,
+        );
+        dev.process_ctrl_queue(mem.as_ref()).unwrap();
+        assert_eq!(read_resp(mem.as_ref(), RESP), VIRTIO_GPU_RESP_OK_NODATA);
+        assert_eq!(reads.lock().unwrap().as_slice(), &[(6u32, 0xABu32, 64u32)]);
+        let mut got = vec![0u8; 64];
+        mem.read_slice(&mut got, GuestAddress(0x30000)).unwrap();
+        assert!(got.iter().all(|&x| x == 0xAB));
     }
 
     #[test]
